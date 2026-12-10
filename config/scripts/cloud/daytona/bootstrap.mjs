@@ -135,9 +135,27 @@ try {
     const home = await run('printf %s "$HOME"')
     const root = home + '/agentic-ide-source'
     const profile = home + '/agentic-ide-bootstrap'
-    await run('set -e; if [ ! -d ' + quote(root + '/.git') + ' ]; then git clone --depth 1 --no-tags --single-branch --branch feat/agentic-ide-cloud https://github.com/Harqer/orca.git ' + quote(root) + '; fi; cd ' + quote(root) + ' && test "$(git rev-parse HEAD)" = ' + quote(commit), 180)
-    stage = 'install pinned pnpm and compile native runtime'
-    await run(toolPath + 'cd ' + quote(root) + ' && test "$(pnpm --version)" = 12.18.0 && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:orcad', 1800)
+    // A retry must never rebuild a running IDE or discard tracked edits.
+    const running = await sandbox.process.list({ tag: 'agentic-ide-runtime', state: 'running' })
+    if (running.items.length) throw new Error('IDE runtime is already running; stop it explicitly before updating')
+    await run('set -e; if [ ! -d ' + quote(root + '/.git') + ' ]; then git clone --depth 1 --no-tags --single-branch --branch feat/agentic-ide-cloud https://github.com/Harqer/orca.git ' + quote(root) + '; fi; cd ' + quote(root) +
+      ' && test "$(git remote get-url origin)" = https://github.com/Harqer/orca.git' +
+      ' && if [ "$(git rev-parse HEAD)" != ' + quote(commit) + ' ]; then' +
+      ' test -z "$(git status --porcelain --untracked-files=no)" || { echo "Remote tracked edits exist; refusing to switch commits" >&2; exit 1; };' +
+      ' git fetch --depth 1 --no-tags origin ' + quote(commit) +
+      ' && git checkout --detach ' + quote(commit) + '; fi' +
+      ' && test "$(git rev-parse HEAD)" = ' + quote(commit), 240)
+    stage = 'install root dependencies and build workspace packages'
+    await run(toolPath + 'cd ' + quote(root) + ' && test "$(pnpm --version)" = 12.18.0 && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:packages', 900)
+    // Mobile is an independent pnpm workspace. Follow the upstream CI action:
+    // keep its lifecycle scripts for the generated webview engines/catalogs.
+    stage = 'install independent mobile workspace dependencies'
+    await run(toolPath + 'cd ' + quote(root + '/mobile') + ' && pnpm install --frozen-lockfile && git diff --exit-code -- package.json pnpm-lock.yaml pnpm-workspace.yaml', 900)
+    stage = 'build and verify required mobile-web bundle'
+    await run(toolPath + 'cd ' + quote(root) + ' && pnpm run build:mobile-web && test -s out/mobile-web/manifest.json', 900)
+    stage = 'compile native headless runtime'
+    // build:orcad reuses the verified node-pty prebuild slot from the earlier attempt.
+    await run(toolPath + 'cd ' + quote(root) + ' && pnpm run build:orcad', 1800)
     stage = 'existing terminal RPC smoke'
     await run(toolPath + 'cd ' + quote(root) + ' && node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON config/scripts/runtime-verification/daemon-lifecycle/runtime-serve-terminal-smoke.mjs --target orcad', 240)
     console.log('Native runtime terminal smoke passed')
