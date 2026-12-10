@@ -9,6 +9,7 @@ import { markOnboardingProjectAdded } from '@/components/onboarding/onboarding-p
 import { upsertAddedRepoWithProjectHostSetup } from '../completion/add-repo-store-upsert'
 import { worktreeRefreshOptions } from '../host-selection/add-repo-runtime-owner'
 import { planBrowserProjectUpload, uploadBrowserProject } from './browser-project-upload'
+import { IS_HOSTED_CLOUD } from '@/web/pairing/CloudOwnerConnect'
 
 export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, onClone, onCreate }: {
   environmentId: string
@@ -114,7 +115,7 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
         {busy && <Button type="button" variant="outline" onClick={() => active.current?.abort()}>Cancel</Button>}
       </div>
       <div className="flex flex-wrap justify-center gap-1 border-t pt-2">
-        <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onBrowseHost}><FolderOpen className="size-3.5" /> Cloud folder</Button>
+        {!IS_HOSTED_CLOUD && <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onBrowseHost}><FolderOpen className="size-3.5" /> Cloud folder</Button>}
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onClone}>Clone from URL</Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCreate}>New project</Button>
       </div>

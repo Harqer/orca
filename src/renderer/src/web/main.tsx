@@ -5,6 +5,7 @@ import { lazyWithRetry as lazy } from '@/app-shell/startup/lazy-with-retry'
 import ReactDOM from 'react-dom/client'
 import { useTranslation } from 'react-i18next'
 import WebConnect from './pairing/WebConnect'
+import { CloudOwnerConnect, IS_HOSTED_CLOUD } from './pairing/CloudOwnerConnect'
 import { RecoverableRenderErrorBoundary } from '../components/error-boundaries/RecoverableRenderErrorBoundary'
 import {
   clearPairingInputFromAddressBar,
@@ -18,7 +19,7 @@ import {
 } from './pairing/web-runtime-environment'
 import { installWebPreloadApi } from './web-preload-api'
 import { callRuntimeResult } from './runtime/client/web-runtime-calls'
-import { removeActiveRuntimeEnvironment } from './runtime/client/web-runtime-session'
+import { closeActiveRuntimeClients, removeActiveRuntimeEnvironment } from './runtime/client/web-runtime-session'
 import { verifyRemotePairingRuntimeStatus } from '../../../shared/remote-runtime/pairing/remote-pairing-verification'
 import { Button } from '@/components/ui/button'
 import { initWebDeviceKeySupport } from './runtime/security/web-device-key-support'
@@ -35,6 +36,13 @@ const disposeBodyOverlayAttributes = installBodyOverlayAttributes()
 import.meta.hot?.dispose(disposeBodyOverlayAttributes)
 installAppKeyboardRouter()
 const App = lazy(() => import('../App'))
+
+function HostedCloudRoot(): React.JSX.Element {
+  const [connected, setConnected] = useState(false)
+  // Hosted mode never trusts a pasted or previously saved local host to bypass owner authentication.
+  useEffect(() => { clearPairingInputFromAddressBar() }, [])
+  return connected ? <VerifiedRuntimeApp onRepair={() => { closeActiveRuntimeClients(); setConnected(false) }} /> : <CloudOwnerConnect onConnected={() => setConnected(true)} />
+}
 
 function WebRoot(): React.JSX.Element {
   const initialPairingInput = useMemo(() => readPairingInputFromLocation(window.location), [])
@@ -182,7 +190,7 @@ function WebRootBoundary(): React.JSX.Element {
         'Retry the web client or reconnect to the paired runtime.'
       )}
     >
-      <WebRoot />
+      {IS_HOSTED_CLOUD ? <HostedCloudRoot /> : <WebRoot />}
     </RecoverableRenderErrorBoundary>
   )
 }
