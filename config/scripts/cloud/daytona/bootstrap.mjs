@@ -3,16 +3,20 @@
 // Run from the checkout with Node 24 and DAYTONA_API_KEY in the local .env.
 import { Daytona } from '@daytona/sdk'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import process from 'node:process'
 
 const port = 6768
 const mode = process.argv[2] ?? 'inspect'
-if (!['inspect', 'smoke', 'provision'].includes(mode)) throw new Error('Use inspect, smoke or provision')
-const sandboxId = process.env.DAYTONA_SANDBOX_ID?.trim()
-if (!sandboxId && mode !== 'inspect') throw new Error('DAYTONA_SANDBOX_ID is required; creating a sandbox is prohibited')
+if (!['inspect', 'create', 'smoke', 'provision'].includes(mode)) throw new Error('Use inspect, create, smoke or provision')
+const stateDir = resolve(execFileSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim(), 'agentic-ide-daytona')
+const idFile = resolve(stateDir, 'sandbox-id')
+const name = 'agentic-ide'
+const sandboxId = process.env.DAYTONA_SANDBOX_ID?.trim() ||
+  (existsSync(idFile) ? readFileSync(idFile, 'utf8').trim() : undefined)
+if (!sandboxId && !['inspect', 'create'].includes(mode)) throw new Error('No selected sandbox. Run the explicit create command first.')
 if (!process.env.DAYTONA_API_KEY?.trim()) {
   throw new Error('DAYTONA_API_KEY is missing. Load your local .env with node --env-file=.env')
 }
@@ -23,24 +27,63 @@ let sandbox
 let stage = 'inspect existing sandbox'
 
 async function run(command, timeoutSeconds = 60) {
-  const result = await sandbox.exec(command, { timeoutSeconds })
-  if (result.exitCode !== 0) throw new Error('Remote command failed at ' + stage + ' (exit ' + result.exitCode + ')')
+  console.log('Stage:', stage)
+  // GNU timeout stops long remote commands instead of only timing out the SDK wait.
+  const result = await sandbox.exec('timeout --kill-after=15s ' + timeoutSeconds + 's bash -lc ' + quote(command), { timeoutSeconds: timeoutSeconds + 30 })
+  if (result.exitCode !== 0) {
+    console.error('Remote exit:', result.exitCode, 'reason:', result.reason)
+    if (!['read and verify native pairing offer', 'start existing headless runtime'].includes(stage)) {
+      console.error((result.stderr ?? '').slice(-3000))
+    }
+    throw new Error('Remote command failed')
+  }
   return result.stdout.trim()
+
 }
 
 try {
-  // List metadata only, or attach to the explicitly selected existing sandbox.
-  // Never create, start, resume, stop, pause, or delete a sandbox here.
-  if (!sandboxId) {
-    for await (const existing of daytona.v2.iter()) {
-      console.log(JSON.stringify({ id: existing.id, name: existing.name, state: existing.state, persistent: existing.persistent }))
+  // Creation is explicit, named, idempotent and never an implicit fallback from get().
+  if (mode === 'create') {
+    stage = 'select or create the single workspace'
+    if (sandboxId) {
+      sandbox = await daytona.v2.get(sandboxId)
+    } else {
+      const existing = []
+      for await (const item of daytona.v2.iter()) existing.push(item)
+      const matching = existing.filter((item) => item.name === name)
+      if (matching.length > 1 || (!matching.length && existing.length)) {
+        throw new Error('Existing sandboxes need explicit selection; creation refused')
+      }
+      sandbox = matching[0] ?? await daytona.v2.create({
+        name,
+        idempotencyKey: 'agentic-ide-initial-v1',
+        persistent: true,
+        cpuArch: 'amd64',
+        resources: { cpu: 2, cpuMax: 2, memory: 8, memoryMax: 8, disk: 30, diskMax: 30 },
+        lifecyclePolicy: { timeoutSeconds: 3600, onTimeout: 'pause', idleExpirySeconds: 900, onIdleTimeout: 'pause', wakeOnRequest: false },
+        waitSeconds: 0,
+      })
     }
-    process.exit(0)
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+    writeFileSync(idFile, sandbox.id + '\n', { mode: 0o600 })
+    console.log('Selected sandbox:', sandbox.id)
+    await sandbox.wait({ until: 'started', timeoutSeconds: 120 })
+    console.log('Sandbox state:', sandbox.state)
+    console.log('Saved sandbox ID. Run provision to install the IDE.')
+    process.exitCode = 0
+  } else if (!sandboxId) {
+    let count = 0
+    for await (const existing of daytona.v2.iter()) {
+      count++
+      console.log(JSON.stringify({ id: existing.id, name: existing.name, state: existing.state }))
+    }
+    console.log('Total sandboxes:', count)
+  } else {
+    sandbox = await daytona.v2.get(sandboxId)
+    console.log(JSON.stringify({ id: sandbox.id, name: sandbox.name, state: sandbox.state }))
   }
-  sandbox = await daytona.v2.get(sandboxId)
-  console.log(JSON.stringify({ id: sandbox.id, name: sandbox.name, state: sandbox.state, persistent: sandbox.persistent, cpu: sandbox.cpu, memory: sandbox.memory, disk: sandbox.disk }))
-  if (mode === 'inspect') process.exit(0)
-  if (sandbox.state !== 'running') throw new Error('Selected sandbox is not running; inspect its lifecycle before proceeding')
+  if (!['inspect', 'create'].includes(mode)) {
+  if (sandbox.state !== 'started') throw new Error('Selected sandbox is not started. Resume it in the dashboard before proceeding.')
   stage = 'remote command smoke'
   if (await run("printf AGENTIC_IDE_OK") !== 'AGENTIC_IDE_OK') {
     throw new Error('Unexpected remote command output')
@@ -48,20 +91,22 @@ try {
   console.log('Remote execution smoke passed')
   if (mode === 'provision') {
     // Use this checkout's committed source, not an unrelated upstream release.
-    stage = 'verify Node 24 and build tools'
-    await run('node -e \'if (+process.versions.node.split(".")[0] !== 24) process.exit(1)\' && command -v npm && command -v git && command -v python3 && command -v make && command -v g++')
+    stage = 'verify sandbox build tools'
+    await run('command -v npm && command -v git && command -v python3 && command -v make && command -v g++ && command -v timeout')
+    stage = 'install Node 24 and pinned pnpm in sandbox'
+    await run('npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund node@24 pnpm@12.18.0 && "$HOME/.agentic-ide-tools/node_modules/.bin/node" --version', 180)
+    const toolPath = 'export PATH="$HOME/.agentic-ide-tools/node_modules/.bin:$PATH"; '
     const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
     if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('Invalid Git commit')
     stage = 'clone pinned IDE source'
     const home = await run('printf %s "$HOME"')
     const root = home + '/agentic-ide-source'
     const profile = home + '/agentic-ide-bootstrap'
-    await run('git clone --no-tags --single-branch --branch feat/agentic-ide-cloud https://github.com/Harqer/orca.git ' + quote(root) + ' && cd ' + quote(root) + ' && git checkout --detach ' + quote(commit), 180)
+    await run('set -e; if [ ! -d ' + quote(root + '/.git') + ' ]; then git clone --depth 1 --no-tags --single-branch --branch feat/agentic-ide-cloud https://github.com/Harqer/orca.git ' + quote(root) + '; fi; cd ' + quote(root) + ' && test "$(git rev-parse HEAD)" = ' + quote(commit), 180)
     stage = 'install pinned pnpm and compile native runtime'
-    // Same pinned pnpm PATH as the verified Vercel build, including nested pnpm calls.
-    await run('cd ' + quote(root) + ' && npm install --prefix .cache/agentic-pnpm --no-save --no-package-lock --no-audit --no-fund pnpm@12.18.0 && export PATH="$PWD/.cache/agentic-pnpm/node_modules/.bin:$PATH" && test "$(pnpm --version)" = 12.18.0 && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:cli && pnpm run build:orcad', 1800)
+    await run(toolPath + 'cd ' + quote(root) + ' && test "$(pnpm --version)" = 12.18.0 && pnpm install --frozen-lockfile --ignore-scripts && pnpm run build:orcad', 1800)
     stage = 'existing terminal RPC smoke'
-    await run('cd ' + quote(root) + ' && node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON config/scripts/runtime-verification/daemon-lifecycle/runtime-serve-terminal-smoke.mjs --target orcad', 240)
+    await run(toolPath + 'cd ' + quote(root) + ' && node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON config/scripts/runtime-verification/daemon-lifecycle/runtime-serve-terminal-smoke.mjs --target orcad', 240)
     console.log('Native runtime terminal smoke passed')
     stage = 'install Codex SDK and CLI'
     // Install in the remote user profile; never send DAYTONA_API_KEY into the VM.
@@ -75,11 +120,15 @@ try {
     address.searchParams.set('daytona_token', access.accessToken)
     stage = 'start existing headless runtime'
     await run('umask 077 && mkdir -p ' + quote(profile))
-    const launch = 'umask 077; cd ' + quote(root) +
-      ' && export PATH="$PWD/.cache/agentic-pnpm/node_modules/.bin:$HOME/.agentic-ide-tools/node_modules/.bin:$PATH" && export ORCA_SERVE_RUNTIME=orcad && exec pnpm exec orca-dev serve --port ' + port +
+    const processes = await sandbox.process.list({ tag: 'agentic-ide-runtime', state: 'running' })
+    if (processes.items.length) throw new Error('IDE runtime is already running; do not start a duplicate')
+    // Use the actual packaged orcad, not the Electron-backed development CLI.
+    const launch = 'umask 077; ' + toolPath + 'cd ' + quote(root) +
+      ' && export ORCA_USER_DATA=' + quote(profile + '/state') +
+      ' && exec "$(pwd)/out/runtimes/node-$(cat out/orcad/.runtime-node)/bin/node" out/orcad/orcad-server.js --port ' + port +
       ' --bind 0.0.0.0 --project-root ' + quote(root) + ' --pairing-address ' + quote(address.href) +
       ' --recipe-json >' + quote(profile + '/recipe.json') + ' 2>' + quote(profile + '/serve.log')
-    await sandbox.process.start(launch)
+    await sandbox.process.start(launch, { tag: 'agentic-ide-runtime' })
     stage = 'read and verify native pairing offer'
     let recipe
     for (let i = 0; i < 60; i++) {
@@ -100,7 +149,6 @@ try {
     stage = 'save private browser launch URL'
     const url = new URL(webOrigin)
     url.hash = new URLSearchParams({ pairing: recipe.pairingCode }).toString()
-    const stateDir = resolve('.git', 'agentic-ide-daytona')
     mkdirSync(stateDir, { recursive: true, mode: 0o700 })
     writeFileSync(resolve(stateDir, 'connection.json'), JSON.stringify({
       sandboxId: sandbox.id, expiresAt: access.expiresAt, url: url.href
@@ -109,8 +157,12 @@ try {
     console.log('Open the URL privately; it contains expiring credentials. Do not commit or share it.')
     console.log('The native Codex login is still required; no model call has been made.')
   }
-} catch {
+  }
+} catch (error) {
   // SDK exception messages can contain credential-bearing URLs; do not print them.
-  console.error('Daytona setup failed at: ' + stage)
+  console.error('Daytona setup failed at: ' + stage, '(' + (error?.name ?? 'Error') + ')')
+  console.error('Inspect the same sandbox in the dashboard; no automatic creation or deletion was attempted on failure.')
   process.exitCode = 1
+} finally {
+  await daytona.close()
 }
