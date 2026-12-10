@@ -66,6 +66,7 @@ type AddRepoDialogStepContentProps = {
   onStopNestedScan: () => void
   onServerPathChange: (path: string) => void
   onAddServerPath: (kind: 'git' | 'folder') => void
+  onBrowserUploadComplete?: () => void
   onSelectTarget: (id: string) => void
   onRemotePathChange: (path: string) => void
   onAddRemoteRepo: () => void
@@ -134,6 +135,7 @@ export function AddRepoDialogStepContent({
   onStopNestedScan,
   onServerPathChange,
   onAddServerPath,
+  onBrowserUploadComplete,
   onSelectTarget,
   onRemotePathChange,
   onAddRemoteRepo,
@@ -194,6 +196,7 @@ export function AddRepoDialogStepContent({
         directEntry={directEntry}
         onServerPathChange={onServerPathChange}
         onAddServerPath={onAddServerPath}
+        onBrowserUploadComplete={onBrowserUploadComplete}
         onOpenCloneStep={onOpenCloneStep}
         onOpenCreateStep={onOpenCreateStep}
       />

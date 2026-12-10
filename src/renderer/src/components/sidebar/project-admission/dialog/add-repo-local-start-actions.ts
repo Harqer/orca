@@ -1,7 +1,8 @@
 import type { ComponentType } from 'react'
-import { FolderOpen, Globe, Monitor, Plus } from 'lucide-react'
+import { FolderOpen, Globe, Monitor, Plus, Upload } from 'lucide-react'
 import { translate } from '@/i18n/i18n'
 import type { Translate } from '@/i18n/use-translate'
+import { isBrowserProjectUploadClient } from './browser-project-upload'
 
 export type AddRepoLocalStartActionHandlers = {
   onBrowse: () => void
@@ -36,12 +37,13 @@ export function getAddRepoLocalStartActions(
   primaryAction: AddRepoLocalStartAction
   secondaryActions: AddRepoLocalStartAction[]
 } {
+  const browserUpload = browseHostKind === 'runtime' && isBrowserProjectUploadClient()
   const primaryAction = {
     kind: 'browse' as const,
-    icon: FolderOpen,
-    title: t('auto.components.sidebar.add.repo.local.start.actions.2281fdc8c7', 'Browse folder'),
+    icon: browserUpload ? Upload : FolderOpen,
+    title: browserUpload ? 'Upload project' : t('auto.components.sidebar.add.repo.local.start.actions.2281fdc8c7', 'Browse folder'),
     description:
-      browseHostKind === 'runtime'
+      browserUpload ? 'Upload a folder from your computer' : browseHostKind === 'runtime'
         ? t(
             'auto.components.sidebar.add.repo.local.start.actions.runtimeBrowseDescription',
             'Existing Git repository or folder on this host'

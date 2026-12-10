@@ -369,6 +369,7 @@ export default React.memo(function AddRepoDialog({ hosted }: AddRepoDialogProps)
         onStopNestedScan={handleStopNestedScan}
         onServerPathChange={setServerPath}
         onAddServerPath={(kind) => void handleAddServerPath(kind)}
+        onBrowserUploadComplete={closeForFolderHandoff}
         onSelectTarget={(id) => {
           setSelectedTargetId(id)
           setRemoteError(null)

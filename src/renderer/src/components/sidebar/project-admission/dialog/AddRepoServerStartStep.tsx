@@ -6,6 +6,8 @@ import { Input } from '@/components/ui/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { RemoteFileBrowser } from '../../host-path-browser/RemoteFileBrowser'
 import { useTranslate } from '@/i18n/use-translate'
+import { BrowserProjectUpload } from './BrowserProjectUpload'
+import { isBrowserProjectUploadClient } from './browser-project-upload'
 
 type AddRepoServerPathStartStepProps = {
   serverPath: string
@@ -20,6 +22,7 @@ type AddRepoServerPathStartStepProps = {
   onAddServerPath: (kind: 'git' | 'folder') => void
   onOpenCloneStep: () => void
   onOpenCreateStep: () => void
+  onBrowserUploadComplete?: () => void
 }
 
 export function AddRepoServerPathStartStep({
@@ -34,12 +37,14 @@ export function AddRepoServerPathStartStep({
   onServerPathChange,
   onAddServerPath,
   onOpenCloneStep,
-  onOpenCreateStep
+  onOpenCreateStep,
+  onBrowserUploadComplete
 }: AddRepoServerPathStartStepProps): React.JSX.Element {
   const t = useTranslate()
-  const [browsing, setBrowsing] = useState(initialBrowsing)
+  const browserUpload = isBrowserProjectUploadClient()
+  const [browsing, setBrowsing] = useState(initialBrowsing && !browserUpload)
   // Windows picks/Explorer drops arrive prefilled; expose their path immediately.
-  const [pathEntryOpen, setPathEntryOpen] = useState(initialBrowsing || serverPath.trim() !== '')
+  const [pathEntryOpen, setPathEntryOpen] = useState((initialBrowsing && !browserUpload) || serverPath.trim() !== '')
 
   if (browsing && runtimeEnvironmentId) {
     return (
@@ -68,6 +73,28 @@ export function AddRepoServerPathStartStep({
           }}
           onCancel={() => setBrowsing(false)}
         />
+      </>
+    )
+  }
+
+  if (browserUpload && runtimeEnvironmentId && !pathEntryOpen && onBrowserUploadComplete) {
+    return (
+      <>
+        <DialogHeader>
+          <DialogTitle>Import project</DialogTitle>
+          <DialogDescription>Upload a folder from your computer into the selected cloud workspace.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 pt-2">
+          {notice}
+          <BrowserProjectUpload
+            key={runtimeEnvironmentId}
+            environmentId={runtimeEnvironmentId}
+            onComplete={onBrowserUploadComplete}
+            onBrowseHost={() => setBrowsing(true)}
+            onClone={onOpenCloneStep}
+            onCreate={onOpenCreateStep}
+          />
+        </div>
       </>
     )
   }

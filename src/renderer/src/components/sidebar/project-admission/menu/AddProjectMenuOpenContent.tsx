@@ -1,5 +1,5 @@
 import React, { useCallback, useRef, useState } from 'react'
-import { FolderOpen, Globe, Plus, type LucideIcon } from 'lucide-react'
+import { FolderOpen, Globe, Plus, Upload, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   DropdownMenuContent,
@@ -17,6 +17,7 @@ import type {
 import { useAddRepoHostSelection } from '../host-selection/use-add-repo-host-selection'
 import { AddProjectHostSubmenu } from './AddProjectHostSubmenu'
 import { launchAddProjectMenuAction } from './launch-add-project-menu-action'
+import { isBrowserProjectUploadClient } from '../dialog/browser-project-upload'
 
 const NOOP_SET_STEP = (): void => {}
 
@@ -169,12 +170,12 @@ export function AddProjectMenuOpenContent({
         >
           {isComboboxRows ? (
             <span className="flex size-4 shrink-0 items-center justify-center">
-              <Icon className="size-3.5 text-muted-foreground" />
+              {action === 'browse' && isBrowserProjectUploadClient() ? <Upload className="size-3.5 text-muted-foreground" /> : <Icon className="size-3.5 text-muted-foreground" />}
             </span>
           ) : (
-            <Icon />
+            {action === 'browse' && isBrowserProjectUploadClient() ? <Upload /> : <Icon />}
           )}
-          <span className="truncate">{label(t)}</span>
+          <span className="truncate">{action === 'browse' && isBrowserProjectUploadClient() ? 'Upload project…' : label(t)}</span>
           {showShortcut ? <DropdownMenuShortcut>↵</DropdownMenuShortcut> : null}
         </DropdownMenuItem>
       ))}
