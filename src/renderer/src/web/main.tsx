@@ -1,6 +1,6 @@
 import '../assets/main.css'
 
-import { Suspense, useMemo, useState } from 'react'
+import { Suspense, useEffect, useMemo, useState } from 'react'
 import { lazyWithRetry as lazy } from '@/app-shell/startup/lazy-with-retry'
 import ReactDOM from 'react-dom/client'
 import { useTranslation } from 'react-i18next'
@@ -17,6 +17,10 @@ import {
   saveStoredWebRuntimeEnvironment
 } from './pairing/web-runtime-environment'
 import { installWebPreloadApi } from './web-preload-api'
+import { callRuntimeResult } from './runtime/client/web-runtime-calls'
+import { removeActiveRuntimeEnvironment } from './runtime/client/web-runtime-session'
+import { verifyRemotePairingRuntimeStatus } from '../../../shared/remote-runtime/pairing/remote-pairing-verification'
+import { Button } from '@/components/ui/button'
 import { initWebDeviceKeySupport } from './runtime/security/web-device-key-support'
 import { WebPairingSecurityNotice } from './pairing/WebPairingSecurityNotice'
 import { I18nProvider } from '../i18n/I18nProvider'
@@ -64,25 +68,100 @@ function WebRoot(): React.JSX.Element {
     return startupDecision.kind === 'use-stored-environment'
   })
 
+  const [repair, setRepair] = useState(false)
+
   if (!hasEnvironment) {
     return (
       <WebConnect
         initialPairingInput={
-          startupDecision.kind === 'show-connect' ||
-          startupDecision.kind === 'confirm-replace-saved-server'
+          !repair && (startupDecision.kind === 'show-connect' ||
+          startupDecision.kind === 'confirm-replace-saved-server')
             ? startupDecision.initialPairingInput
             : null
         }
-        confirmReplacingSavedServer={startupDecision.kind === 'confirm-replace-saved-server'}
+        confirmReplacingSavedServer={!repair && startupDecision.kind === 'confirm-replace-saved-server'}
         onConnected={() => setHasEnvironment(true)}
       />
     )
   }
 
-  installWebPreloadApi()
+  return <VerifiedRuntimeApp onRepair={() => {
+    removeActiveRuntimeEnvironment()
+    setRepair(true)
+    setHasEnvironment(false)
+  }} />
+}
+
+/** A saved pairing is not proof of a running or compatible cloud backend. */
+function VerifiedRuntimeApp({ onRepair }: { onRepair: () => void }): React.JSX.Element {
+  const [attempt, setAttempt] = useState(0)
+  const [startup, setStartup] = useState<'connecting' | 'failed' | 'ready'>('connecting')
+  const [failedStage, setFailedStage] = useState('runtime connection')
+  useEffect(() => {
+    let current = true
+    const verify = async (): Promise<void> => {
+      let stage = 'runtime connection'
+      try {
+        installWebPreloadApi()
+        const status = verifyRemotePairingRuntimeStatus(
+          await callRuntimeResult<unknown>('status.get', undefined, 15000)
+        )
+        if (!status.ok) throw new Error('Runtime status verification failed')
+        if (!current) return
+        stage = 'project catalog'
+        const catalog = await callRuntimeResult<{ repos: unknown[] }>('repo.list', undefined, 15000)
+        if (!Array.isArray(catalog.repos)) throw new Error('Invalid project catalog')
+        if (!current) return
+        stage = 'persistent UI state'
+        const state = await callRuntimeResult<{ ui: unknown }>('ui.get', undefined, 15000)
+        if (typeof state.ui !== 'object' || state.ui === null) throw new Error('Invalid UI state')
+        if (current) setStartup('ready')
+      } catch {
+        // Exceptions from transport/proxy libraries may contain access tokens. Never render them.
+        if (current) {
+          setFailedStage(stage)
+          setStartup('failed')
+        }
+      }
+    }
+    void verify()
+    return () => { current = false }
+  }, [attempt])
+
+  if (startup !== 'ready') {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-background p-6 text-foreground">
+        <div className="w-full max-w-lg space-y-4 rounded-lg border border-border bg-card p-6">
+          <h1 className="text-lg font-semibold">Agentic IDE</h1>
+          {startup === 'connecting' ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              Connecting to the cloud runtime and loading its saved project state…
+            </p>
+          ) : (
+            <>
+              <p role="alert" className="text-sm text-destructive">
+                Could not load {failedStage}. The IDE has not opened an empty replacement workspace.
+              </p>
+              <p className="text-sm text-muted-foreground">
+                Verify that the existing cloud sandbox is running and its private connection is still valid.
+                Retry or reconnect with a current pairing link.
+              </p>
+              <div className="flex gap-2">
+                <Button onClick={() => {
+                  setStartup('connecting')
+                  setAttempt((value) => value + 1)
+                }}>Retry connection</Button>
+                <Button variant="outline" onClick={onRepair}>Reconnect server</Button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    )
+  }
   return (
     <>
-      <Suspense fallback={<div className="min-h-dvh bg-background" />}>
+      <Suspense fallback={<div className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground">Loading Agentic IDE…</div>}>
         <App />
       </Suspense>
       <WebPairingSecurityNotice />
