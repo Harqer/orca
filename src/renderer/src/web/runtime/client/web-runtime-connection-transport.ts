@@ -25,6 +25,8 @@ import {
 import { WebRuntimeConnectionWaiters } from './web-runtime-connection-waiters'
 import { pairedRuntimeConnectionToken } from '../../../../../shared/remote-runtime/pairing/paired-runtime-connection'
 
+import { cloudPreviewForSocket } from '../../pairing/cloud-preview-credential'
+
 const RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 15_000]
 
 export class WebRuntimeConnectionTransport {
@@ -37,6 +39,7 @@ export class WebRuntimeConnectionTransport {
   private requestCounter = 0
   private reconnectAttempt = 0
   private intentionallyClosed = false
+  private resolvingPreview = false
   private readonly timers = new WebRuntimeConnectionTimers()
   private readonly subscriptionRegistry: WebRuntimeSubscriptionRegistry
   readonly requestRegistry: WebRuntimeRequestRegistry
@@ -203,10 +206,25 @@ export class WebRuntimeConnectionTransport {
   }
 
   private openSocket(plan: WebRuntimeAuthPlan): void {
+    if (this.resolvingPreview || this.intentionallyClosed || this.ws) return
+    const preview = cloudPreviewForSocket(this.connection.endpoint, this.reconnectAttempt)
+    if (preview instanceof Promise) {
+      this.resolvingPreview = true
+      void preview.then(endpoint => {
+        if (!this.intentionallyClosed && !this.ws) this.openResolvedSocket(plan, endpoint)
+      }, () => {
+        if (!this.intentionallyClosed) this.scheduleReconnect()
+      }).finally(() => { this.resolvingPreview = false })
+      return
+    }
+    this.openResolvedSocket(plan, preview ?? this.connection.endpoint)
+  }
+
+  private openResolvedSocket(plan: WebRuntimeAuthPlan, endpoint: string): void {
     let socket: WebSocket
     try {
       this.lifecycle.assertCurrent?.()
-      socket = new WebSocket(withWebClientUpgradeMarker(this.connection.endpoint))
+      socket = new WebSocket(withWebClientUpgradeMarker(endpoint))
     } catch (error) {
       this.requestRegistry.rejectAll(error instanceof Error ? error.message : String(error))
       this.scheduleReconnect()

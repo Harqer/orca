@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { rememberCloudPreview } from './cloud-preview-credential'
 import { parseWebPairingInput } from './web-pairing'
 import { createStoredWebRuntimeEnvironment, readStoredWebRuntimeEnvironment, saveStoredWebRuntimeEnvironment } from './web-runtime-environment'
 import { closeActiveRuntimeClients } from '../runtime/client/web-runtime-session'
@@ -14,14 +15,21 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
   const active = useRef<AbortController | null>(null)
   const connect = async (signal: AbortSignal): Promise<void> => {
     setState('connecting')
-    for (let attempt = 0; attempt < 12; attempt++) {
+    const deadline = Date.now() + 180_000
+    for (let attempt = 0; attempt < 45 && Date.now() < deadline; attempt++) {
       setMessage('Connecting to your private cloud workspace…')
       const response = await fetch('/api/cloud', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'connect' }), signal })
-      const result = await response.json()
-      if (response.status === 401) { setState('login'); return }
+      const result = await response.json().catch(() => ({ error: 'Cloud gateway did not return a valid response. Retry or sign in to Vercel again.' }))
+      if (response.status === 401) { setMessage('Your website session expired. Sign in again.'); setState('login'); return }
       if (response.status === 202) {
         setMessage(result.stage ?? 'Waiting for cloud workspace…')
-        await new Promise<void>(resolve => setTimeout(resolve, 3000))
+        await new Promise<void>(resolve => setTimeout(resolve, 4000))
+        signal.throwIfAborted()
+        continue
+      }
+      if ([429, 502, 503, 504].includes(response.status) && attempt < 2) {
+        setMessage(result.error ?? 'Cloud service is temporarily unavailable; retrying…')
+        await new Promise<void>(resolve => setTimeout(resolve, 4000))
         signal.throwIfAborted()
         continue
       }
@@ -29,6 +37,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
       const offer = parseWebPairingInput(result.pairing)
       if (!offer || offer.scope !== 'runtime' || !offer.endpoint.startsWith('wss://')) throw new Error('Invalid cloud pairing')
       signal.throwIfAborted()
+      rememberCloudPreview(offer.endpoint, result.expiresAt)
       closeActiveRuntimeClients()
       saveStoredWebRuntimeEnvironment(createStoredWebRuntimeEnvironment({
         name: 'Agentic IDE Cloud', offer, previousEnvironment: readStoredWebRuntimeEnvironment()

@@ -39,3 +39,20 @@ test('Daytona terminal output uses frames and a cursor at EOF', () => {
   assert.throws(() => decodeProcessOutput({ frames: [], eof: false, nextCursor: 'cursor', truncatedHead: false }))
   assert.throws(() => decodeProcessOutput({ frames: [], eof: true, truncatedHead: true }))
 })
+
+test('preview renewal is authenticated, same-origin, and does not request resume', async () => {
+  const login = await handleCloudRequest(request({ action: 'login', key }), env)
+  const cookie = login.headers.get('set-cookie').split(';')[0]
+  let calls = 0
+  const renew = async (_env, options) => {
+    calls++
+    assert.deepEqual(options, { refreshOnly: true })
+    return { endpoint: 'wss://preview.example/?daytona_token=short-lived', expiresAt: new Date(Date.now() + 3600000).toISOString() }
+  }
+  assert.equal((await handleCloudRequest(request({ action: 'refresh-preview' }), env, renew)).status, 401)
+  assert.equal((await handleCloudRequest(request({ action: 'refresh-preview' }, cookie, 'https://other.example'), env, renew)).status, 403)
+  const response = await handleCloudRequest(request({ action: 'refresh-preview' }, cookie), env, renew)
+  assert.equal(response.status, 200)
+  assert.equal(calls, 1)
+  assert.equal(response.headers.get('cache-control'), 'no-store')
+})

@@ -74,13 +74,16 @@ export function decodeProcessOutput(page) {
   }
   return page.frames.filter(frame => frame.channel === 'stdout').map(frame => frame.data).join('')
 }
-async function connect(env) {
+export async function connect(env, { refreshOnly = false } = {}) {
   const id = env.DAYTONA_SANDBOX_ID
   if (!/^sbx_[A-Za-z0-9_-]+$/.test(id ?? '') || !env.DAYTONA_API_KEY) throw new ControlError('Cloud configuration missing', 503)
   const base = API + '/sandboxes/' + encodeURIComponent(id)
   const api = (path, stage, method, body) => call(base + path, env.DAYTONA_API_KEY, stage, method, body)
   let sandbox = await api('', 'Read existing sandbox')
   if (sandbox.id !== id || sandbox.persistent !== true || sandbox.class !== 'linux') throw new ControlError('Unexpected sandbox identity')
+  if (refreshOnly && sandbox.status !== 'running') {
+    throw new ControlError('Workspace is paused or unavailable. Reconnect to resume it.', 409)
+  }
   if (sandbox.status === 'paused' || sandbox.status === 'stopped') {
     const operation = sandbox.status === 'paused' ? 'resume' : 'start'
     try { await api('/' + operation, 'Wake existing sandbox', 'POST') }
@@ -92,16 +95,20 @@ async function connect(env) {
   }
   if (sandbox.status !== 'running') throw new ControlError('Sandbox is not recoverable', 409)
   const [endpoint, access, execToken] = await Promise.all([
-    api('/ports/' + PORT, 'Configure private preview', 'PUT', { public: false }),
+    refreshOnly
+      ? api('/ports/' + PORT, 'Verify private preview')
+      : api('/ports/' + PORT, 'Configure private preview', 'PUT', { public: false }),
     api('/access-token', 'Issue private preview credential', 'POST', { operations: [], ports: [PORT], ttl_seconds: 3600 }),
-    api('/access-token', 'Issue sandbox-only execution credential', 'POST', { operations: ['toolbox:exec'], ports: [], ttl_seconds: 120 })
+    refreshOnly ? Promise.resolve(null) : api('/access-token', 'Issue sandbox-only execution credential', 'POST', { operations: ['toolbox:exec'], ports: [], ttl_seconds: 120 })
   ])
   if (endpoint.public !== false || endpoint.port !== PORT) throw new ControlError('Private preview verification failed')
   const address = secureUrl(endpoint.url)
   if (typeof access.access_token !== 'string' || !access.access_token) throw new ControlError('Invalid preview credential')
   address.protocol = 'wss:'
   address.searchParams.set('daytona_token', access.access_token)
-  if (typeof execToken.access_token !== 'string' || !execToken.access_token) throw new ControlError('Invalid execution credential')
+  if (access.operations?.length !== 0 || access.ports?.length !== 1 || access.ports[0] !== PORT || !Number.isFinite(Date.parse(access.expires_at))) throw new ControlError('Preview credential scope invalid')
+  if (refreshOnly) return { endpoint: address.href, expiresAt: access.expires_at }
+  if (typeof execToken?.access_token !== 'string' || !execToken.access_token) throw new ControlError('Invalid execution credential')
   const toolbox = secureUrl(sandbox.toolbox_proxy_url).href.replace(/\/$/, '') + '/' + encodeURIComponent(id)
   const tool = (path, stage, method, body) => call(toolbox + path, execToken.access_token, stage, method, body)
   async function run(shellCommand, stage) {
@@ -109,7 +116,7 @@ async function connect(env) {
     if (typeof proc.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(proc.id)) throw new ControlError(stage)
     try {
       if (proc.exitCode !== 0 || proc.reason !== 'exited') throw new ControlError(stage)
-      const page = proc.logs ?? await tool('/processes/' + encodeURIComponent(proc.id) + '/logs', stage)
+      const page = proc.logs?.eof === true ? proc.logs : await tool('/processes/' + encodeURIComponent(proc.id) + '/logs', stage)
       const stdout = decodeProcessOutput(page)
       return JSON.parse(stdout)
     } finally {
@@ -168,9 +175,9 @@ export async function handleCloudRequest(request, env = process.env, connectRunt
   }
   if (input?.action === 'logout') return reply(200, { authenticated: false }, { 'Set-Cookie': cookie('', 0) })
   if (!verifySession(key, readCookie(request))) return reply(401, { error: 'Sign in first' })
-  if (input?.action !== 'connect') return reply(400, { error: 'Unknown action' })
+  if (input?.action !== 'connect' && input?.action !== 'refresh-preview') return reply(400, { error: 'Unknown action' })
   try {
-    const result = await connectRuntime(env)
+    const result = await connectRuntime(env, { refreshOnly: input.action === 'refresh-preview' })
     return reply(result.pending ? 202 : 200, result)
   } catch (error) {
     // Never return provider errors, process output, stack traces or URLs containing credentials.

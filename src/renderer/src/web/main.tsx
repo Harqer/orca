@@ -19,7 +19,7 @@ import {
 } from './pairing/web-runtime-environment'
 import { installWebPreloadApi } from './web-preload-api'
 import { callRuntimeResult } from './runtime/client/web-runtime-calls'
-import { closeActiveRuntimeClients, removeActiveRuntimeEnvironment } from './runtime/client/web-runtime-session'
+import { closeActiveRuntimeClients, removeActiveRuntimeEnvironment, subscribeWebRuntimeStatus } from './runtime/client/web-runtime-session'
 import { verifyRemotePairingRuntimeStatus } from '../../../shared/remote-runtime/pairing/remote-pairing-verification'
 import { Button } from '@/components/ui/button'
 import { initWebDeviceKeySupport } from './runtime/security/web-device-key-support'
@@ -39,9 +39,28 @@ const App = lazy(() => import('../App'))
 
 function HostedCloudRoot(): React.JSX.Element {
   const [connected, setConnected] = useState(false)
+  const [contactLost, setContactLost] = useState(false)
   // Hosted mode never trusts a pasted or previously saved local host to bypass owner authentication.
   useEffect(() => { clearPairingInputFromAddressBar() }, [])
-  return connected ? <VerifiedRuntimeApp onRepair={() => { closeActiveRuntimeClients(); setConnected(false) }} /> : <CloudOwnerConnect onConnected={() => setConnected(true)} />
+  useEffect(() => {
+    if (!connected) return
+    return subscribeWebRuntimeStatus(snapshot => {
+      setContactLost(snapshot.transport === 'disconnected' &&
+        (snapshot.verification === 'blocked' || snapshot.verification === 'unavailable'))
+    })
+  }, [connected])
+  const repair = (): void => {
+    closeActiveRuntimeClients()
+    setContactLost(false)
+    setConnected(false)
+  }
+  return connected ? <>
+    <VerifiedRuntimeApp onRepair={repair} />
+    {contactLost && <div role="status" className="fixed bottom-5 right-5 z-50 max-w-sm space-y-2 rounded-lg border border-border bg-card p-4 text-sm text-foreground shadow-lg">
+      <p>Cloud connection interrupted. Your project files remain on the cloud workspace.</p>
+      <Button onClick={repair}>Reconnect cloud workspace</Button>
+    </div>}
+  </> : <CloudOwnerConnect onConnected={() => setConnected(true)} />
 }
 
 function WebRoot(): React.JSX.Element {
@@ -112,16 +131,16 @@ function VerifiedRuntimeApp({ onRepair }: { onRepair: () => void }): React.JSX.E
       try {
         installWebPreloadApi()
         const status = verifyRemotePairingRuntimeStatus(
-          await callRuntimeResult<unknown>('status.get', undefined, 15000)
+          await callRuntimeResult<unknown>('status.get', undefined, 30000)
         )
         if (!status.ok) throw new Error('Runtime status verification failed')
         if (!current) return
-        stage = 'project catalog'
-        const catalog = await callRuntimeResult<{ repos: unknown[] }>('repo.list', undefined, 15000)
+        stage = 'native project catalog and persistent UI state'
+        const [catalog, state] = await Promise.all([
+          callRuntimeResult<{ repos: unknown[] }>('repo.list', undefined, 30000),
+          callRuntimeResult<{ ui: unknown }>('ui.get', undefined, 30000)
+        ])
         if (!Array.isArray(catalog.repos)) throw new Error('Invalid project catalog')
-        if (!current) return
-        stage = 'persistent UI state'
-        const state = await callRuntimeResult<{ ui: unknown }>('ui.get', undefined, 15000)
         if (typeof state.ui !== 'object' || state.ui === null) throw new Error('Invalid UI state')
         if (current) setStartup('ready')
       } catch {
