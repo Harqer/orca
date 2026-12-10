@@ -9,8 +9,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import process from 'node:process'
 
 const port = 6768
-const mode = process.argv[2] ?? 'smoke'
-if (!['smoke', 'provision'].includes(mode)) throw new Error('Use smoke or provision')
+const mode = process.argv[2] ?? 'inspect'
+if (!['inspect', 'smoke', 'provision'].includes(mode)) throw new Error('Use inspect, smoke or provision')
+const sandboxId = process.env.DAYTONA_SANDBOX_ID?.trim()
+if (!sandboxId && mode !== 'inspect') throw new Error('DAYTONA_SANDBOX_ID is required; creating a sandbox is prohibited')
 if (!process.env.DAYTONA_API_KEY?.trim()) {
   throw new Error('DAYTONA_API_KEY is missing. Load your local .env with node --env-file=.env')
 }
@@ -18,8 +20,7 @@ const daytona = new Daytona()
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'"
 const webOrigin = 'https://agentic-sarympjp3-mddlecloudy-7106s-projects.vercel.app'
 let sandbox
-let keep = false
-let stage = 'create sandbox'
+let stage = 'inspect existing sandbox'
 
 async function run(command, timeoutSeconds = 60) {
   const result = await sandbox.exec(command, { timeoutSeconds })
@@ -28,14 +29,18 @@ async function run(command, timeoutSeconds = 60) {
 }
 
 try {
-  // Smoke always deletes its temporary VM; provisioning pauses at the one-hour ceiling.
-  sandbox = await daytona.v2.create({
-    persistent: mode === 'provision',
-    lifecyclePolicy: mode === 'smoke'
-      ? { timeoutSeconds: 300, onTimeout: 'delete' }
-      : { timeoutSeconds: 3600, onTimeout: 'pause' },
-  })
-  console.log('Sandbox:', sandbox.id)
+  // List metadata only, or attach to the explicitly selected existing sandbox.
+  // Never create, start, resume, stop, pause, or delete a sandbox here.
+  if (!sandboxId) {
+    for await (const existing of daytona.v2.iter()) {
+      console.log(JSON.stringify({ id: existing.id, name: existing.name, state: existing.state, persistent: existing.persistent }))
+    }
+    process.exit(0)
+  }
+  sandbox = await daytona.v2.get(sandboxId)
+  console.log(JSON.stringify({ id: sandbox.id, name: sandbox.name, state: sandbox.state, persistent: sandbox.persistent, cpu: sandbox.cpu, memory: sandbox.memory, disk: sandbox.disk }))
+  if (mode === 'inspect') process.exit(0)
+  if (sandbox.state !== 'running') throw new Error('Selected sandbox is not running; inspect its lifecycle before proceeding')
   stage = 'remote command smoke'
   if (await run("printf AGENTIC_IDE_OK") !== 'AGENTIC_IDE_OK') {
     throw new Error('Unexpected remote command output')
@@ -100,7 +105,6 @@ try {
     writeFileSync(resolve(stateDir, 'connection.json'), JSON.stringify({
       sandboxId: sandbox.id, expiresAt: access.expiresAt, url: url.href
     }, null, 2), { mode: 0o600, flag: 'wx' })
-    keep = true
     console.log('Private pairing URL saved to .git/agentic-ide-daytona/connection.json')
     console.log('Open the URL privately; it contains expiring credentials. Do not commit or share it.')
     console.log('The native Codex login is still required; no model call has been made.')
@@ -109,9 +113,4 @@ try {
   // SDK exception messages can contain credential-bearing URLs; do not print them.
   console.error('Daytona setup failed at: ' + stage)
   process.exitCode = 1
-} finally {
-  if (sandbox && !keep) {
-    try { await sandbox.delete(); console.log('Temporary sandbox deleted') }
-    catch { console.error('Sandbox cleanup failed; delete it in the Daytona dashboard: ' + sandbox.id); process.exitCode = 1 }
-  }
 }
