@@ -201,7 +201,39 @@ try {
     console.log(JSON.stringify({ id: sandbox.id, name: sandbox.name, state: sandbox.state }))
   }
   if (!['inspect', 'create'].includes(mode)) {
-  if (sandbox.state !== 'started') throw new Error('Selected sandbox is not started. Resume it in the dashboard before proceeding.')
+  // Only an explicit connect request authorizes waking the existing sandbox.
+  // Resume preserves saved memory; start would discard it on a paused Linux sandbox.
+  if (mode === 'connect') {
+    stage = 'wake selected sandbox'
+    if (sandbox.state === 'pausing') {
+      await sandbox.wait({ until: 'paused', timeoutSeconds: 120 })
+      sandbox = await daytona.v2.get(sandbox.id)
+    } else if (sandbox.state === 'stopping') {
+      await sandbox.wait({ until: 'stopped', timeoutSeconds: 120 })
+      sandbox = await daytona.v2.get(sandbox.id)
+    }
+    if (sandbox.state === 'paused') {
+      console.log('Resuming existing sandbox (saved processes and disk preserved)')
+      await sandbox.resume({ timeoutSeconds: 120 })
+      sandbox = await daytona.v2.get(sandbox.id)
+    } else if (sandbox.state === 'stopped') {
+      console.log('Starting existing sandbox from its persistent disk')
+      await sandbox.start({ timeoutSeconds: 120 })
+      sandbox = await daytona.v2.get(sandbox.id)
+    } else if (['queued', 'creating', 'starting'].includes(sandbox.state)) {
+      await sandbox.wait({ until: 'started', timeoutSeconds: 120 })
+      sandbox = await daytona.v2.get(sandbox.id)
+    }
+    console.log('Sandbox state:', sandbox.state)
+  }
+  if (sandbox.state !== 'started') {
+    stage = 'sandbox readiness'
+    console.error('Sandbox state:', sandbox.state, '— no runtime requests can be made.')
+    if (mode === 'health' || mode === 'smoke' || mode === 'provision') {
+      console.error('Run the explicit connect command to wake the existing sandbox. This check does not start compute.')
+    }
+    throw new Error('Selected sandbox is not started')
+  }
   stage = 'remote command smoke'
   if (await run("printf AGENTIC_IDE_OK") !== 'AGENTIC_IDE_OK') {
     throw new Error('Unexpected remote command output')
