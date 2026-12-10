@@ -50,14 +50,29 @@ export function validateOffer(pairingUrl, address) {
   return code
 }
 async function call(url, credential, stage, method = 'GET', body) {
-  const response = await fetch(url, {
+  const started = Date.now()
+  let response
+  try {
+    response = await fetch(url, {
     method, headers: { Authorization: 'Bearer ' + credential, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(15000)
-  })
-  if (!response.ok) throw new ControlError(stage, response.status === 409 ? 409 : 502)
+    redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000)
+    })
+  } catch {
+    console.warn('[cloud] ' + stage + ' transport failed after ' + (Date.now() - started) + 'ms')
+    throw new ControlError(stage + ' — provider request timed out or failed', 504)
+  }
+  console.info('[cloud] ' + stage + ' HTTP ' + response.status + ' in ' + (Date.now() - started) + 'ms')
+  if (!response.ok) throw new ControlError(stage + ' — HTTP ' + response.status, response.status === 409 ? 409 : 502)
   if (response.status === 204) return null
   return response.json()
+}
+// Daytona ProcessLogsResponse uses frames and a continuation cursor even at EOF.
+export function decodeProcessOutput(page) {
+  if (!Array.isArray(page?.frames) || page.truncatedHead || page.eof !== true) {
+    throw new ControlError('Incomplete native process output')
+  }
+  return page.frames.filter(frame => frame.channel === 'stdout').map(frame => frame.data).join('')
 }
 async function connect(env) {
   const id = env.DAYTONA_SANDBOX_ID
@@ -76,16 +91,16 @@ async function connect(env) {
     return { pending: true, stage: 'Waiting for sandbox readiness' }
   }
   if (sandbox.status !== 'running') throw new ControlError('Sandbox is not recoverable', 409)
-  const endpoint = await api('/ports/' + PORT, 'Configure private preview', 'PUT', { public: false })
+  const [endpoint, access, execToken] = await Promise.all([
+    api('/ports/' + PORT, 'Configure private preview', 'PUT', { public: false }),
+    api('/access-token', 'Issue private preview credential', 'POST', { operations: [], ports: [PORT], ttl_seconds: 3600 }),
+    api('/access-token', 'Issue sandbox-only execution credential', 'POST', { operations: ['toolbox:exec'], ports: [], ttl_seconds: 120 })
+  ])
   if (endpoint.public !== false || endpoint.port !== PORT) throw new ControlError('Private preview verification failed')
   const address = secureUrl(endpoint.url)
-  // Credential for the browser has no toolbox or lifecycle permissions.
-  const access = await api('/access-token', 'Issue private preview credential', 'POST', { operations: [], ports: [PORT], ttl_seconds: 3600 })
   if (typeof access.access_token !== 'string' || !access.access_token) throw new ControlError('Invalid preview credential')
   address.protocol = 'wss:'
   address.searchParams.set('daytona_token', access.access_token)
-  // The project API key stays on the website control plane. Toolbox sees only this bounded token.
-  const execToken = await api('/access-token', 'Issue sandbox-only execution credential', 'POST', { operations: ['toolbox:exec'], ports: [], ttl_seconds: 120 })
   if (typeof execToken.access_token !== 'string' || !execToken.access_token) throw new ControlError('Invalid execution credential')
   const toolbox = secureUrl(sandbox.toolbox_proxy_url).href.replace(/\/$/, '') + '/' + encodeURIComponent(id)
   const tool = (path, stage, method, body) => call(toolbox + path, execToken.access_token, stage, method, body)
@@ -95,22 +110,26 @@ async function connect(env) {
     try {
       if (proc.exitCode !== 0 || proc.reason !== 'exited') throw new ControlError(stage)
       const page = proc.logs ?? await tool('/processes/' + encodeURIComponent(proc.id) + '/logs', stage)
-      if (!Array.isArray(page.items) || page.truncatedHead || page.nextCursor) throw new ControlError(stage)
-      const stdout = page.items.filter(frame => frame.channel === 'stdout').map(frame => frame.data).join('')
+      const stdout = decodeProcessOutput(page)
       return JSON.parse(stdout)
     } finally {
       if (proc.state === 'terminal') await tool('/processes/' + encodeURIComponent(proc.id), 'Clean temporary process output', 'DELETE').catch(() => {})
     }
   }
   const cli = '"$HOME/agentic-ide-bootstrap/state/cli/bin/orca" --environment local'
-  let status
-  try { status = await run(cli + ' status --json', 'Verify native runtime') } catch {
+  let pair
+  try {
+    // The browser verifies status, catalog and UI itself. One CLI call is sufficient to establish pairing.
+    pair = await run(cli + ' pair --address ' + quote(address.href) + ' --rotate --json', 'Renew native pairing')
+  } catch (error) {
+    console.warn('[cloud] Native pairing unavailable; inspecting runtime process')
     // Do not start a second process while the existing native runtime owns its profile.
     const list = await tool('/processes?state=running', 'Inspect existing runtime processes')
     if (!Array.isArray(list.items)) throw new ControlError('Invalid process catalog')
     const running = list.items.some(p => p.tag === 'agentic-ide-runtime' || p.name === 'agentic-ide-runtime' ||
       String(p.shellCommand ?? '').includes('orcad-server.js') ||
       (Array.isArray(p.argv) && p.argv.some(arg => String(arg).includes('orcad-server.js'))))
+    if (running) throw error
     if (!running) {
       const launch = 'umask 077; export PATH="$HOME/.agentic-ide-tools/node_modules/.bin:$PATH"; ' +
         'cd "$HOME/agentic-ide-source" && export ORCA_USER_DATA="$HOME/agentic-ide-bootstrap/state" && ' +
@@ -123,12 +142,9 @@ async function connect(env) {
     }
     return { pending: true, stage: 'Loading existing native runtime' }
   }
-  if (!status.ok || !status.result?.runtimeId) throw new ControlError('Native runtime status invalid')
-  const catalog = await run(cli + ' repo list --json', 'Read persistent project catalog')
-  if (!catalog.ok || !Array.isArray(catalog.result?.repos)) throw new ControlError('Native catalog invalid')
-  const pair = await run(cli + ' pair --address ' + quote(address.href) + ' --rotate --json', 'Renew native pairing')
   if (!pair.ok || !pair.result?.available || pair.result.scope !== 'runtime') throw new ControlError('Native pairing unavailable')
-  return { pairing: validateOffer(pair.result.pairingUrl, address), expiresAt: access.expires_at, projects: catalog.result.repos.length }
+  return { pairing: validateOffer(pair.result.pairingUrl, address), expiresAt: access.expires_at }
+
 }
 
 export async function handleCloudRequest(request, env = process.env, connectRuntime = connect) {
@@ -158,6 +174,7 @@ export async function handleCloudRequest(request, env = process.env, connectRunt
     return reply(result.pending ? 202 : 200, result)
   } catch (error) {
     // Never return provider errors, process output, stack traces or URLs containing credentials.
+    console.warn('[cloud] Connect failed: ' + (error instanceof ControlError ? error.stage : 'unexpected internal error'))
     return reply(error instanceof ControlError ? error.status : 502, { error: error instanceof ControlError ? error.stage : 'Cloud connection failed' })
   }
 }
