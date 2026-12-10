@@ -26,19 +26,53 @@ const webOrigin = 'https://agentic-sarympjp3-mddlecloudy-7106s-projects.vercel.a
 let sandbox
 let stage = 'inspect existing sandbox'
 
-async function run(command, timeoutSeconds = 60) {
+async function run(command, timeoutSeconds = 60, options = {}) {
   console.log('Stage:', stage)
-  // GNU timeout stops long remote commands instead of only timing out the SDK wait.
-  const result = await sandbox.exec('timeout --kill-after=15s ' + timeoutSeconds + 's bash -lc ' + quote(command), { timeoutSeconds: timeoutSeconds + 30 })
+  // SDK-native server execution deadline kills the remote process tree; the
+  // caller wait deadline alone does not stop the command.
+  const result = await sandbox.exec(command, {
+    ...options,
+    executionTimeoutSeconds: timeoutSeconds,
+    timeoutSeconds: timeoutSeconds + 30
+  })
   if (result.exitCode !== 0) {
     console.error('Remote exit:', result.exitCode, 'reason:', result.reason)
     if (!['read and verify native pairing offer', 'start existing headless runtime'].includes(stage)) {
-      console.error((result.stderr ?? '').slice(-3000))
+      console.error((result.output ?? '').slice(-5000))
     }
     throw new Error('Remote command failed')
   }
   return result.stdout.trim()
+}
 
+async function ensureBuildTools() {
+  const packages = {
+    node: 'nodejs', npm: 'npm', git: 'git', python3: 'python3',
+    make: 'make', 'g++': 'g++', cc: 'gcc', objdump: 'binutils',
+    curl: 'curl', tar: 'tar', xz: 'xz-utils', unzip: 'unzip',
+    'pkg-config': 'pkg-config'
+  }
+  const tools = Object.keys(packages)
+  const probe = 'for tool in ' + tools.map(quote).join(' ') +
+    '; do command -v "$tool" >/dev/null 2>&1 || printf "%s\\n" "$tool"; done'
+  stage = 'detect missing sandbox build tools'
+  const missing = (await run(probe)).split(/\s+/).filter(Boolean)
+  if (!missing.length) {
+    console.log('All required build commands are available')
+    return
+  }
+  console.log('Missing tools:', missing.join(', '))
+  const install = [...new Set(missing.map(tool => packages[tool]))]
+  if (install.some(pkg => !pkg)) throw new Error('Unexpected tool probe output')
+  stage = 'install missing sandbox packages'
+  await run('set -e; if ! command -v apt-get >/dev/null; then echo "Sandbox is not Debian/Ubuntu; inspect OS before installing packages" >&2; exit 1; fi; export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends ' +
+    [...new Set(['ca-certificates', ...install])].map(quote).join(' '), 600, { user: 'root' })
+  stage = 'verify installed build tools'
+  const remaining = await run(probe)
+  if (remaining) {
+    console.error('Still missing:', remaining)
+    throw new Error('Build prerequisites are incomplete')
+  }
 }
 
 try {
@@ -91,8 +125,7 @@ try {
   console.log('Remote execution smoke passed')
   if (mode === 'provision') {
     // Use this checkout's committed source, not an unrelated upstream release.
-    stage = 'verify sandbox build tools'
-    await run('command -v npm && command -v git && command -v python3 && command -v make && command -v g++ && command -v timeout')
+    await ensureBuildTools()
     stage = 'install Node 24 and pinned pnpm in sandbox'
     await run('npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund node@24 pnpm@12.18.0 && "$HOME/.agentic-ide-tools/node_modules/.bin/node" --version', 180)
     const toolPath = 'export PATH="$HOME/.agentic-ide-tools/node_modules/.bin:$PATH"; '
@@ -110,7 +143,7 @@ try {
     console.log('Native runtime terminal smoke passed')
     stage = 'install Codex SDK and CLI'
     // Install in the remote user profile; never send DAYTONA_API_KEY into the VM.
-    await run('npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund @openai/codex @openai/codex-sdk && cp ' + quote(root + '/config/scripts/cloud/daytona/codex-agent.mjs') + ' "$HOME/.agentic-ide-tools/codex-agent.mjs" && "$HOME/.agentic-ide-tools/node_modules/.bin/codex" --version', 180)
+    await run(toolPath + 'npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund @openai/codex @openai/codex-sdk && cp ' + quote(root + '/config/scripts/cloud/daytona/codex-agent.mjs') + ' "$HOME/.agentic-ide-tools/codex-agent.mjs" && "$HOME/.agentic-ide-tools/node_modules/.bin/codex" --version', 180)
     stage = 'private runtime preview'
     const endpoint = await sandbox.ports.expose(port, { public: false })
     const access = await sandbox.createAccessToken({ operations: [], ports: [port], ttlSeconds: 3600 })
