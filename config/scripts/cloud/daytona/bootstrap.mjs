@@ -3,14 +3,14 @@
 // Run from the checkout with Node 24 and DAYTONA_API_KEY in the local .env.
 import { Daytona } from '@daytona/sdk'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import process from 'node:process'
 
 const port = 6768
 const mode = process.argv[2] ?? 'inspect'
-if (!['inspect', 'create', 'smoke', 'provision'].includes(mode)) throw new Error('Use inspect, create, smoke or provision')
+if (!['inspect', 'create', 'smoke', 'provision', 'connect', 'health'].includes(mode)) throw new Error('Use inspect, create, smoke, provision, connect or health')
 const stateDir = resolve(execFileSync('git', ['rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).trim(), 'agentic-ide-daytona')
 const idFile = resolve(stateDir, 'sandbox-id')
 const name = 'agentic-ide'
@@ -22,7 +22,7 @@ if (!process.env.DAYTONA_API_KEY?.trim()) {
 }
 const daytona = new Daytona()
 const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'"
-const webOrigin = 'https://agentic-sarympjp3-mddlecloudy-7106s-projects.vercel.app'
+const webOrigin = 'https://agentic-ide-git-feat-agentic-414353-mddlecloudy-7106s-projects.vercel.app'
 let sandbox
 let stage = 'inspect existing sandbox'
 
@@ -37,7 +37,7 @@ async function run(command, timeoutSeconds = 60, options = {}) {
   })
   if (result.exitCode !== 0) {
     console.error('Remote exit:', result.exitCode, 'reason:', result.reason)
-    if (!['read and verify native pairing offer', 'start existing headless runtime'].includes(stage)) {
+    if (!['read and verify native pairing offer', 'start existing headless runtime', 'renew native pairing'].includes(stage)) {
       console.error((result.output ?? '').slice(-5000))
     }
     throw new Error('Remote command failed')
@@ -73,6 +73,90 @@ async function ensureBuildTools() {
     console.error('Still missing:', remaining)
     throw new Error('Build prerequisites are incomplete')
   }
+}
+
+async function existingRuntimePaths() {
+  stage = 'locate existing runtime and profile'
+  const home = await run('printf %s "$HOME"')
+  const root = home + '/agentic-ide-source'
+  const profile = home + '/agentic-ide-bootstrap'
+  const toolPath = 'export PATH="$HOME/.agentic-ide-tools/node_modules/.bin:$PATH"; '
+  return { root, profile, toolPath, cli: quote(profile + '/state/cli/bin/orca') + ' --environment local' }
+}
+
+async function nativeHealth(cli) {
+  stage = 'verify native runtime status'
+  const status = JSON.parse(await run(cli + ' status --json', 30))
+  if (!status.ok || !status.result?.runtimeId) throw new Error('Invalid native status')
+  stage = 'read native project catalog'
+  const catalog = JSON.parse(await run(cli + ' repo list --json', 30))
+  if (!catalog.ok || !Array.isArray(catalog.result?.repos)) throw new Error('Invalid native project catalog')
+  console.log('Native runtime verified; graph:', status.result.graphStatus)
+  console.log('Registered projects:', catalog.result.repos.length)
+  if (!catalog.result.repos.length) console.log('The catalog is genuinely empty. Import or clone a project in the browser.')
+}
+
+async function connectExistingRuntime() {
+  const { root, profile, toolPath, cli } = await existingRuntimePaths()
+  stage = 'verify existing compiled runtime'
+  await run('test -s ' + quote(root + '/out/orcad/orcad-server.js') + ' && test -s ' + quote(root + '/out/orcad/.runtime-node'))
+  stage = 'private runtime preview'
+  const endpoint = await sandbox.ports.expose(port, { public: false })
+  const access = await sandbox.createAccessToken({ operations: [], ports: [port], ttlSeconds: 3600 })
+  const address = new URL(endpoint.url)
+  if (address.protocol !== 'https:') throw new Error('Expected HTTPS preview')
+  address.protocol = 'wss:'
+  address.searchParams.set('daytona_token', access.accessToken)
+  const processes = await sandbox.process.list({ tag: 'agentic-ide-runtime', state: 'running' })
+  if (processes.items.length > 1) throw new Error('Multiple runtime processes detected')
+  if (!processes.items.length) {
+    stage = 'start existing headless runtime'
+    await run('umask 077 && mkdir -p ' + quote(profile))
+    const launch = 'umask 077; ' + toolPath + 'cd ' + quote(root) +
+      ' && export ORCA_USER_DATA=' + quote(profile + '/state') +
+      ' && exec "$(pwd)/out/runtimes/node-$(cat out/orcad/.runtime-node)/bin/node" out/orcad/orcad-server.js --port ' + port +
+      ' --bind 0.0.0.0 --project-root ' + quote(root) + ' --pairing-address ' + quote(address.href) +
+      ' --recipe-json >' + quote(profile + '/recipe.json') + ' 2>' + quote(profile + '/serve.log')
+    // Clear only the previous readiness receipt, not the persistent runtime profile.
+    await run('rm -f ' + quote(profile + '/recipe.json'))
+    await sandbox.process.start(launch, { tag: 'agentic-ide-runtime' })
+    let ready = false
+    for (let i = 0; i < 60; i++) {
+      const result = await sandbox.exec('test -s ' + quote(profile + '/recipe.json') + ' && test -x ' + quote(profile + '/state/cli/bin/orca'), { timeoutSeconds: 5 })
+      if (result.exitCode === 0) { ready = true; break }
+      await delay(1000)
+    }
+    if (!ready) throw new Error('Existing runtime did not become ready')
+  } else {
+    console.log('Reusing existing running runtime; no restart or rebuild')
+  }
+  await nativeHealth(cli)
+  stage = 'renew native pairing'
+  // The native CLI creates a fresh access link on the running server, preserving its identity and sessions.
+  const pair = JSON.parse(await run(cli + ' pair --address ' + quote(address.href) + ' --rotate --json', 30))
+  if (!pair.ok || !pair.result?.available || pair.result.scope !== 'runtime') throw new Error('Native pairing failed')
+  const pairingCode = pair.result.pairingUrl
+  const code = pairingCode.startsWith('orca://') ? new URL(pairingCode).searchParams.get('code') : pairingCode
+  if (!code) throw new Error('Missing native pairing code')
+  const offer = JSON.parse(Buffer.from(code, 'base64url').toString('utf8'))
+  if (offer.scope !== 'runtime' || new URL(offer.endpoint).href !== address.href) throw new Error('Native pairing did not preserve private preview authentication')
+  stage = 'verify external WebSocket upgrade'
+  // This is a network reachability probe, not a successful native RPC authentication.
+  await new Promise((resolve, reject) => {
+    const socket = new WebSocket(address.href)
+    const timer = setTimeout(() => { socket.close(); reject(new Error('Preview timeout')) }, 15000)
+    socket.addEventListener('open', () => { clearTimeout(timer); socket.close(); resolve() }, { once: true })
+    socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Preview unreachable')) }, { once: true })
+  })
+  console.log('Private external WebSocket upgrade passed')
+  stage = 'save private browser launch URL'
+  const url = new URL(webOrigin)
+  url.hash = new URLSearchParams({ pairing: pairingCode }).toString()
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 })
+  const tmp = resolve(stateDir, 'connection.json.tmp-' + process.pid)
+  writeFileSync(tmp, JSON.stringify({ sandboxId: sandbox.id, expiresAt: access.expiresAt, url: url.href }, null, 2), { mode: 0o600, flag: 'wx' })
+  renameSync(tmp, resolve(stateDir, 'connection.json'))
+  console.log('Private launch URL saved. Open it without printing the credential.')
 }
 
 try {
@@ -162,51 +246,12 @@ try {
     stage = 'install Codex SDK and CLI'
     // Install in the remote user profile; never send DAYTONA_API_KEY into the VM.
     await run(toolPath + 'npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund @openai/codex @openai/codex-sdk && cp ' + quote(root + '/config/scripts/cloud/daytona/codex-agent.mjs') + ' "$HOME/.agentic-ide-tools/codex-agent.mjs" && "$HOME/.agentic-ide-tools/node_modules/.bin/codex" --version', 180)
-    stage = 'private runtime preview'
-    const endpoint = await sandbox.ports.expose(port, { public: false })
-    const access = await sandbox.createAccessToken({ operations: [], ports: [port], ttlSeconds: 3600 })
-    const address = new URL(endpoint.url)
-    if (address.protocol !== 'https:') throw new Error('Expected HTTPS preview')
-    address.protocol = 'wss:'
-    address.searchParams.set('daytona_token', access.accessToken)
-    stage = 'start existing headless runtime'
-    await run('umask 077 && mkdir -p ' + quote(profile))
-    const processes = await sandbox.process.list({ tag: 'agentic-ide-runtime', state: 'running' })
-    if (processes.items.length) throw new Error('IDE runtime is already running; do not start a duplicate')
-    // Use the actual packaged orcad, not the Electron-backed development CLI.
-    const launch = 'umask 077; ' + toolPath + 'cd ' + quote(root) +
-      ' && export ORCA_USER_DATA=' + quote(profile + '/state') +
-      ' && exec "$(pwd)/out/runtimes/node-$(cat out/orcad/.runtime-node)/bin/node" out/orcad/orcad-server.js --port ' + port +
-      ' --bind 0.0.0.0 --project-root ' + quote(root) + ' --pairing-address ' + quote(address.href) +
-      ' --recipe-json >' + quote(profile + '/recipe.json') + ' 2>' + quote(profile + '/serve.log')
-    await sandbox.process.start(launch, { tag: 'agentic-ide-runtime' })
-    stage = 'read and verify native pairing offer'
-    let recipe
-    for (let i = 0; i < 60; i++) {
-      const result = await sandbox.exec('cat ' + quote(profile + '/recipe.json'), { timeoutSeconds: 5 })
-      try { recipe = JSON.parse(result.stdout); if (recipe.pairingCode) break } catch { /* startup */ }
-      await delay(1000)
-    }
-    if (!recipe?.pairingCode) throw new Error('No native pairing offer received')
-    const code = recipe.pairingCode.startsWith('orca://')
-      ? new URL(recipe.pairingCode).searchParams.get('code')
-      : recipe.pairingCode
-    if (!code) throw new Error('Missing native pairing code')
-    const offer = JSON.parse(Buffer.from(code, 'base64url').toString('utf8'))
-    // Do not hand-edit the offer or fall back to an unauthenticated port.
-    if (offer.scope !== 'runtime' || new URL(offer.endpoint).href !== address.href) {
-      throw new Error('Existing native pairing did not preserve private preview authentication')
-    }
-    stage = 'save private browser launch URL'
-    const url = new URL(webOrigin)
-    url.hash = new URLSearchParams({ pairing: recipe.pairingCode }).toString()
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
-    writeFileSync(resolve(stateDir, 'connection.json'), JSON.stringify({
-      sandboxId: sandbox.id, expiresAt: access.expiresAt, url: url.href
-    }, null, 2), { mode: 0o600, flag: 'wx' })
-    console.log('Private pairing URL saved to .git/agentic-ide-daytona/connection.json')
-    console.log('Open the URL privately; it contains expiring credentials. Do not commit or share it.')
-    console.log('The native Codex login is still required; no model call has been made.')
+    await connectExistingRuntime()
+  } else if (mode === 'connect') {
+    await connectExistingRuntime()
+  } else if (mode === 'health') {
+    const { cli } = await existingRuntimePaths()
+    await nativeHealth(cli)
   }
   }
 } catch (error) {
