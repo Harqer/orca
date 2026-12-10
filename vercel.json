@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "corepack pnpm install --frozen-lockfile --ignore-scripts",
+  "buildCommand": "corepack pnpm run build:web",
+  "outputDirectory": "out/web",
+  "rewrites": [
+    {
+      "source": "/",
+      "destination": "/web-index.html"
+    }
+  ]
+}
