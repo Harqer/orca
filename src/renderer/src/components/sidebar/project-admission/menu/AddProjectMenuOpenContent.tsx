@@ -172,8 +172,10 @@ export function AddProjectMenuOpenContent({
             <span className="flex size-4 shrink-0 items-center justify-center">
               {action === 'browse' && isBrowserProjectUploadClient() ? <Upload className="size-3.5 text-muted-foreground" /> : <Icon className="size-3.5 text-muted-foreground" />}
             </span>
+          ) : action === 'browse' && isBrowserProjectUploadClient() ? (
+            <Upload />
           ) : (
-            {action === 'browse' && isBrowserProjectUploadClient() ? <Upload /> : <Icon />}
+            <Icon />
           )}
           <span className="truncate">{action === 'browse' && isBrowserProjectUploadClient() ? 'Upload project…' : label(t)}</span>
           {showShortcut ? <DropdownMenuShortcut>↵</DropdownMenuShortcut> : null}
