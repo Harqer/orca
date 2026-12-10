@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { handleCloudRequest, issueSession, verifySession, validateOffer } from './website-control.mjs'
+import { handleCloudRequest, issueSession, verifySession, validateOffer, decodeProcessOutput } from './website-control.mjs'
 const key = 'a'.repeat(64)
 const env = { AGENTIC_OWNER_KEY: key, DAYTONA_API_KEY: 'server-only-test-key', DAYTONA_SANDBOX_ID: 'sbx_test' }
 const origin = 'https://ide.example'
@@ -32,4 +32,10 @@ test('pairing must point to the issued private websocket endpoint', () => {
   const encode = o => Buffer.from(JSON.stringify(o)).toString('base64url')
   assert.equal(validateOffer(encode(offer), address), encode(offer))
   assert.throws(() => validateOffer(encode({ ...offer, endpoint: 'ws://localhost:6768' }), address))
+})
+
+test('Daytona terminal output uses frames and a cursor at EOF', () => {
+  assert.equal(decodeProcessOutput({ frames: [{channel: 'stdout', data: '{"ok":'}, {channel: 'stderr', data: 'warning'}, {channel: 'stdout', data: 'true}'}], eof: true, nextCursor: 'cursor', truncatedHead: false }), '{"ok":true}')
+  assert.throws(() => decodeProcessOutput({ frames: [], eof: false, nextCursor: 'cursor', truncatedHead: false }))
+  assert.throws(() => decodeProcessOutput({ frames: [], eof: true, truncatedHead: true }))
 })
