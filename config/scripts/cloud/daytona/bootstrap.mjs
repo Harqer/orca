@@ -60,7 +60,7 @@ try {
     console.log('Native runtime terminal smoke passed')
     stage = 'install Codex SDK and CLI'
     // Install in the remote user profile; never send DAYTONA_API_KEY into the VM.
-    await run('npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund @openai/codex @openai/codex-sdk && "$HOME/.agentic-ide-tools/node_modules/.bin/codex" --version', 180)
+    await run('npm install --prefix "$HOME/.agentic-ide-tools" --no-audit --no-fund @openai/codex @openai/codex-sdk && cp ' + quote(root + '/config/scripts/cloud/daytona/codex-agent.mjs') + ' "$HOME/.agentic-ide-tools/codex-agent.mjs" && "$HOME/.agentic-ide-tools/node_modules/.bin/codex" --version', 180)
     stage = 'private runtime preview'
     const endpoint = await sandbox.ports.expose(port, { public: false })
     const access = await sandbox.createAccessToken({ operations: [], ports: [port], ttlSeconds: 3600 })
