@@ -40,9 +40,10 @@ native/windows-security/bin/
 .pnpm-store/
 package-lock.json
 
+# Local credentials and deployment metadata; never track dotenv variants.
 .env
-.env.local
-.env.*.local
+.env.*
+/.vercel/
 
 .vscode/
 .idea/
