@@ -25,10 +25,14 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
   const [progress, setProgress] = useState({ done: 0, bytes: 0 })
   const [error, setError] = useState<string | null>(null)
   const partialPath = useRef<string | null>(null)
+  const mounted = useRef(false)
   useEffect(() => {
     // Browser directory selection supplies relative paths, never desktop absolute paths.
-    input.current?.setAttribute('webkitdirectory', '')
-    return () => active.current?.abort()
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      active.current?.abort()
+    }
   }, [environmentId])
   const start = async (): Promise<void> => {
     if (!plan || active.current) return
@@ -47,6 +51,7 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
         }
       })
       controller.signal.throwIfAborted()
+      partialPath.current = null
       const added = upsertAddedRepoWithProjectHostSetup(repo, { runtimeEnvironmentId: environmentId }).repo
       const options = worktreeRefreshOptions(environmentId)
       await useAppStore.getState().fetchWorktrees(added.id, options)
@@ -54,11 +59,12 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       const workspace = selectWorktreesByRepo(useAppStore.getState())[added.id]?.find(
         (item) => item.hostId === options.executionHostId && item.path === added.path
       )
-      if (workspace) {
-        activateAndRevealWorktree(workspace.id, {
-          sidebarRevealBehavior: 'auto', executionHostId: options.executionHostId
-        })
+      if (!workspace) {
+        throw new Error('Files uploaded, but the cloud workspace could not be opened. Reconnect and open the saved project.')
       }
+      activateAndRevealWorktree(workspace.id, {
+        sidebarRevealBehavior: 'auto', executionHostId: options.executionHostId
+      })
       await markOnboardingProjectAdded('addedFolder')
       controller.signal.throwIfAborted()
       toast.success('Project uploaded', { description: added.displayName })
@@ -67,18 +73,23 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       const message = controller.signal.aborted ? 'Upload cancelled.' :
         cause instanceof Error ? cause.message : 'Project upload failed.'
       const detail = partialPath.current ? ' Partial files may remain at ' + partialPath.current + '. No existing project was overwritten.' : ''
-      setError(message + detail)
-      toast.error(message + detail)
+      if (mounted.current && active.current === controller) {
+        setError(message + detail)
+      }
+      if (!controller.signal.aborted || mounted.current) toast.error(message + detail)
     } finally {
       if (active.current === controller) {
         active.current = null
-        setBusy(false)
+        if (mounted.current) setBusy(false)
       }
     }
   }
   return (
     <div className="space-y-3">
-      <input ref={input} type="file" multiple className="hidden" aria-label="Choose project folder"
+      <input ref={(element) => {
+        input.current = element
+        element?.setAttribute('webkitdirectory', '')
+      }} type="file" multiple className="hidden" aria-label="Choose project folder"
         onChange={(event) => {
           try {
             setPlan(planBrowserProjectUpload(Array.from(event.target.files ?? [])))
@@ -109,8 +120,11 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       </div>}
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       <div className="flex gap-2">
-        <Button type="button" disabled={busy || !plan} onClick={() => void start()} className="flex-1">
-          {busy ? 'Uploading…' : 'Upload project'}
+        <Button type="button" disabled={busy} onClick={() => {
+          if (plan) void start()
+          else input.current?.click()
+        }} className="flex-1">
+          {busy ? 'Uploading…' : plan ? 'Upload project' : 'Select folder to upload'}
         </Button>
         {busy && <Button type="button" variant="outline" onClick={() => active.current?.abort()}>Cancel</Button>}
       </div>

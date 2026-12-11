@@ -3,6 +3,8 @@ import { toast } from 'sonner'
 import { callRuntimeRpc } from '@/runtime/rpc/calls/runtime-rpc-call'
 import type { AddRepoExistingWorkspaceSource } from '../../../../../../shared/telemetry/schemas/telemetry-property-schemas'
 import type { Repo } from '../../../../../../shared/repository/repo-types'
+import { IS_HOSTED_CLOUD } from '@/web/pairing/CloudOwnerConnect'
+import { getRuntimeDefaultCreateProjectParent } from '../create/runtime-create-project-parent'
 import { getCloneDestinationAutoFill } from '../create/clone-defaults'
 import type { AddRepoDialogStep } from './add-repo-dialog-types'
 import { translate } from '@/i18n/i18n'
@@ -73,6 +75,9 @@ export function useAddRepoCloneFlow({
   hostTokenRef.current = hostToken
   // Reject stale callbacks after a clone flow is reset or superseded.
   const cloneGenRef = useRef(0)
+  const destinationTouched = useRef(false)
+  const activeCloudClone = useRef<{ environmentId: string; operationId: string } | null>(null)
+  const cloneInFlight = useRef(false)
   // Allow late settings hydration to fill the default once per clone-step entry.
   const [cloneStepAutoFilled, setCloneStepAutoFilled] = useState(false)
 
@@ -100,8 +105,36 @@ export function useAddRepoCloneFlow({
     setCloneDestination(cloneDestinationAutoFill.destination)
   }
 
+  useEffect(() => {
+    if (!IS_HOSTED_CLOUD || step !== 'clone' || !hostToken || cloneDestination || destinationTouched.current) return
+    let current = true
+    const gen = cloneGenRef.current
+    void getRuntimeDefaultCreateProjectParent(hostToken, 15_000).then((parent) => {
+      if (current && gen === cloneGenRef.current && !destinationTouched.current && hostTokenRef.current === hostToken) {
+        setCloneDestination((value) => value || parent)
+      }
+    }).catch((error) => {
+      if (current && gen === cloneGenRef.current && !destinationTouched.current) {
+        setCloneError(extractIpcErrorMessage(error, 'Could not load the cloud project folder. Enter a host path or reopen the dialog.'))
+      }
+    })
+    return () => { current = false }
+  }, [step, hostToken, cloneDestination])
+
   const resetCloneFlow = useCallback((): void => {
     cloneGenRef.current++
+    destinationTouched.current = false
+    const active = activeCloudClone.current
+    activeCloudClone.current = null
+    cloneInFlight.current = false
+    if (active) {
+      void callRuntimeRpc<{ outcome: string }>(
+        { kind: 'environment', environmentId: active.environmentId },
+        'repo.cloneCancel', { operationId: active.operationId }, { wake: false }
+      ).then((result) => {
+        if (result.outcome === 'unconfirmed') toast.error('Cloud clone cancellation could not be confirmed. Check the project catalog before retrying.')
+      }).catch(() => toast.error('Cloud clone cancellation could not be confirmed. Check the project catalog before retrying.'))
+    }
     setCloneUrl('')
     setCloneDestination('')
     setIsCloning(false)
@@ -116,6 +149,7 @@ export function useAddRepoCloneFlow({
     setCloneError(null)
   }, [])
   const changeCloneDestination = useCallback((destination: string): void => {
+    destinationTouched.current = true
     setCloneDestination(destination)
     setCloneError(null)
   }, [])
@@ -148,13 +182,14 @@ export function useAddRepoCloneFlow({
 
   const handleClone = useCallback(async (): Promise<void> => {
     // Why: without a resolved host the clone below would land on this computer.
-    if (!cloneArgs.url || !cloneArgs.destination || hostId === null) {
+    if (cloneInFlight.current || !cloneArgs.url || !cloneArgs.destination || hostId === null || (IS_HOSTED_CLOUD && !activeRuntimeEnvironmentId)) {
       return
     }
     const requestHostToken = hostTokenRef.current
     const gen = ++cloneGenRef.current
     const isCurrent = (): boolean =>
       gen === cloneGenRef.current && requestHostToken === hostTokenRef.current
+    cloneInFlight.current = true
     setIsCloning(true)
     setCloneError(null)
     setCloneProgress(null)
@@ -163,7 +198,21 @@ export function useAddRepoCloneFlow({
       if (await checkCloneFolderTaken(target, isCurrent)) {
         return
       }
-      const repo =
+      if (!isCurrent()) return
+      let cloudRepo: Repo | undefined
+      if (IS_HOSTED_CLOUD && target.kind === 'environment') {
+        const operationId = crypto.randomUUID()
+        activeCloudClone.current = { environmentId: target.environmentId, operationId }
+        const result = await callRuntimeRpc<{ repo: Repo } | { cancelled: true }>(
+          target, 'repo.cloneCancellable', { ...cloneArgs, operationId }, {
+            timeoutMs: 10 * 60_000, wake: true,
+            beforeSend: () => { if (!isCurrent()) throw new Error('Clone cancelled') }
+          }
+        )
+        if ('cancelled' in result) return
+        cloudRepo = result.repo
+      }
+      const repo = cloudRepo ?? (
         target.kind === 'environment'
           ? // Cloning is the user's act: it may wake an idle-stopped WSL host (#46567).
             (
@@ -172,7 +221,7 @@ export function useAddRepoCloneFlow({
                 wake: true
               })
             ).repo
-          : await window.api.repos.clone(cloneArgs)
+          : await window.api.repos.clone(cloneArgs))
       if (!isCurrent()) {
         return
       }
@@ -198,6 +247,8 @@ export function useAddRepoCloneFlow({
       setCloneError(message)
     } finally {
       if (isCurrent()) {
+        activeCloudClone.current = null
+        cloneInFlight.current = false
         setIsCloning(false)
       }
     }

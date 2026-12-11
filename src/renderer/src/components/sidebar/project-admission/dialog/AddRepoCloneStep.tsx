@@ -55,7 +55,7 @@ export function CloneStep({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault()
-      if (canClone) {
+      if (canClone && !submitDisabled) {
         onClone()
       }
     }
@@ -184,7 +184,7 @@ export function CloneStep({
           />
         )}
 
-        {cloneError && <p className="text-[11px] text-destructive">{cloneError}</p>}
+        {cloneError && <p role="alert" className="text-[11px] text-destructive">{cloneError}</p>}
 
         <Button onClick={onClone} disabled={!canClone || submitDisabled} className="w-full">
           {isCloning

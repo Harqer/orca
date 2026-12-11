@@ -85,65 +85,79 @@ export async function uploadBrowserProject(
   }, 60_000)
   if ('error' in created) throw new Error(created.error)
   const repo = created.repo
-  controls.onCreated(repo)
-  invalidateRuntimeWorktreeCaches()
-  check()
   if (repo.kind !== 'folder' || !repo.path.endsWith('/' + name)) {
     throw new Error('The runtime did not create the requested new folder project.')
   }
-  const detected = await call<{ worktrees: Worktree[] }>('worktree.detectedList', {
+  controls.onCreated(repo)
+  invalidateRuntimeWorktreeCaches()
+  try {
+    check()
+    const detected = await call<{ worktrees: Worktree[] }>('worktree.detectedList', {
     repo: repo.id, acceptRepoCatalogKind: true
   }, 30_000)
-  const workspace = detected.worktrees.find((worktree) => worktree.path === repo.path)
-  if (!workspace) throw new Error('The new folder has no runtime workspace.')
-  const owner = { worktree: toRuntimeWorktreeSelector(workspace.id), expectedExecutionHostId: 'local' }
-  const directories = new Set<string>()
-  let done = 0
-  let sentBytes = 0
-  for (const { file, relativePath } of plan.entries) {
-    check()
-    const parts = relativePath.split('/')
-    for (let i = 1; i < parts.length; i++) {
-      const directory = parts.slice(0, i).join('/')
-      if (!directories.has(directory)) {
-        check()
-        await call('files.createDirNoClobber', { ...owner, relativePath: directory })
-        directories.add(directory)
-      }
-    }
-    const tempRelativePath = runtimeSiblingTempPath(relativePath, 'upload')
-    let committed = false
-    try {
+    const workspace = detected.worktrees.find((worktree) => worktree.path === repo.path)
+    if (!workspace) throw new Error('The new folder has no runtime workspace.')
+    const owner = { worktree: toRuntimeWorktreeSelector(workspace.id), expectedExecutionHostId: 'local' }
+    const directories = new Set<string>()
+    let done = 0
+    let sentBytes = 0
+    for (const { file, relativePath } of plan.entries) {
       check()
-      // Exclusive creation before writing; commitUpload refuses existing destinations.
-      await call('files.createFile', { ...owner, relativePath: tempRelativePath })
-      let offset = 0
-      do {
+      const parts = relativePath.split('/')
+      for (let i = 1; i < parts.length; i++) {
+        const directory = parts.slice(0, i).join('/')
+        if (!directories.has(directory)) {
+          check()
+          await call('files.createDirNoClobber', { ...owner, relativePath: directory })
+          directories.add(directory)
+        }
+      }
+      const tempRelativePath = runtimeSiblingTempPath(relativePath, 'upload')
+      let committed = false
+      try {
         check()
-        const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK_BYTES).arrayBuffer())
+        // Exclusive creation before writing; commitUpload refuses existing destinations.
+        await call('files.createFile', { ...owner, relativePath: tempRelativePath })
+        let offset = 0
+        while (offset < file.size) {
+          check()
+          const bytes = new Uint8Array(await file.slice(offset, offset + CHUNK_BYTES).arrayBuffer())
+          check()
+          await call('files.writeBase64Chunk', {
+            ...owner, relativePath: tempRelativePath,
+            contentBase64: encodeBase64Bytes(bytes), append: offset > 0
+          }, 30_000)
+          offset += bytes.length
+          sentBytes += bytes.length
+          controls.onProgress(done, sentBytes)
+        }
         check()
-        await call('files.writeBase64Chunk', {
-          ...owner, relativePath: tempRelativePath,
-          contentBase64: encodeBase64Bytes(bytes), append: offset > 0
+        await call('files.commitUpload', {
+          ...owner, tempRelativePath, finalRelativePath: relativePath
         }, 30_000)
-        offset += bytes.length
-        sentBytes += bytes.length
-        controls.onProgress(done, sentBytes)
-      } while (offset < file.size)
-      check()
-      await call('files.commitUpload', {
-        ...owner, tempRelativePath, finalRelativePath: relativePath
-      }, 30_000)
-      committed = true
-      controls.onProgress(++done, sentBytes)
-    } finally {
-      if (!committed) {
-        // A failed/changed connection is never followed to another host.
-        await call('files.delete', { ...owner, relativePath: tempRelativePath, recursive: false }).catch(() => {})
+        committed = true
+        controls.onProgress(++done, sentBytes)
+      } finally {
+        if (!committed) {
+          // A failed/changed connection is never followed to another host.
+          await call('files.delete', { ...owner, relativePath: tempRelativePath, recursive: false }).catch(() => {})
+        }
       }
     }
+    check()
+    invalidateRuntimeWorktreeCaches()
+    return repo
+  } catch (error) {
+    // The folder was created solely for this attempt. Unregister it on the same pinned
+    // connection, but preserve any files on disk for recovery. Never follow a new host.
+    try {
+      assertActiveEnvironment(environmentId)
+      await call('repo.rm', { repo: repo.id })
+    } catch {
+      // A lost connection makes rollback unconfirmed; the UI reports the partial path.
+    } finally {
+      invalidateRuntimeWorktreeCaches()
+    }
+    throw error
   }
-  check()
-  invalidateRuntimeWorktreeCaches()
-  return repo
 }
