@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { handleCloudRequest, issueSession, verifySession, validateOffer, decodeProcessOutput, connect } from './website-control.mjs'
 import { nativePreviewAddress, attachPreviewCredential, summarizeNativeStatus } from './native-pairing.mjs'
+import { CLOUD_ORIGIN, issueLaunchProof, verifyLaunchProof } from './owner-launch-proof.mjs'
 const key = 'a'.repeat(64)
 const env = { AGENTIC_OWNER_KEY: key, DAYTONA_API_KEY: 'server-only-test-key', DAYTONA_SANDBOX_ID: 'sbx_test' }
 const origin = 'https://ide.example'
@@ -185,4 +186,37 @@ test('native CLI status uses nested runtime and graph fields', () => {
   assert.deepEqual(summarizeNativeStatus(status),{reachable:true,state:'ready',graph:'ready',running:true,hasRuntimeId:true})
   assert.equal(summarizeNativeStatus({ok:true,result:{app:{running:false},runtime:{reachable:false,state:'stale_bootstrap',runtimeId:null},graph:{state:'not_running'}}}).reachable,false)
   assert.throws(() => summarizeNativeStatus({ok:true,result:{runtimeId:'host'}}))
+})
+
+test('local launcher proof is audience-bound, time-limited and not an owner key or session cookie', () => {
+  const now = Date.now()
+  const proof = issueLaunchProof(key, now)
+  assert.notEqual(proof, key)
+  assert.notEqual(proof, issueLaunchProof(key, now))
+  assert.equal(verifyLaunchProof(key, proof, CLOUD_ORIGIN, now), true)
+  assert.equal(verifyLaunchProof(key, proof, 'https://other.example', now), false)
+  assert.equal(verifyLaunchProof('b'.repeat(64), proof, CLOUD_ORIGIN, now), false)
+  assert.equal(verifyLaunchProof(key, proof, CLOUD_ORIGIN, now + 91_000), false)
+  assert.equal(verifyLaunchProof(key, proof, CLOUD_ORIGIN, now - 91_000), false)
+  assert.equal(verifyLaunchProof(key, proof.slice(0,-1) + (proof.endsWith('0') ? '1' : '0'), CLOUD_ORIGIN, now), false)
+  assert.equal(verifySession(key, proof, now), false)
+  assert.equal(verifyLaunchProof(key, issueSession(key, now), CLOUD_ORIGIN, now), false)
+})
+test('launcher exchange issues native owner session cookie without waking compute', async () => {
+  let calls = 0
+  const connect = async () => { calls++; return {} }
+  const post = (proof, site = CLOUD_ORIGIN, destination = CLOUD_ORIGIN) => new Request(destination + '/api/cloud', {
+    method: 'POST', headers: { origin: site, 'Content-Type': 'application/json' }, body: JSON.stringify({ action:'login-launch', proof })
+  })
+  const proof = issueLaunchProof(key)
+  const login = await handleCloudRequest(post(proof),env,connect)
+  assert.equal(login.status,200)
+  assert.match(login.headers.get('set-cookie'), /HttpOnly; Secure; SameSite=Strict/)
+  const cookie = login.headers.get('set-cookie').split(';')[0]
+  const status = await handleCloudRequest(new Request(CLOUD_ORIGIN + '/api/cloud',{headers:{cookie}}),env,connect)
+  assert.deepEqual(await status.json(), {authenticated:true})
+  assert.equal((await handleCloudRequest(post(proof,'https://other.example'),env,connect)).status,403)
+  assert.equal((await handleCloudRequest(post(proof,'https://other.example','https://other.example'),env,connect)).status,401)
+  assert.equal((await handleCloudRequest(post(issueLaunchProof(key,Date.now()-100_000)),env,connect)).status,401)
+  assert.equal(calls,0)
 })

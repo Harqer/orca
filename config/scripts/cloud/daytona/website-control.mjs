@@ -1,6 +1,7 @@
 // Server-only control plane. No browser-selected sandbox, shell command or provider key.
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { nativePreviewAddress, attachPreviewCredential } from './native-pairing.mjs'
+import { verifyLaunchProof } from './owner-launch-proof.mjs'
 const PORT = 6768
 const API = 'https://api.daytona.com'
 const COOKIE = '__Host-agentic-owner'
@@ -185,6 +186,10 @@ export async function handleCloudRequest(request, env = process.env, connectRunt
   } catch { return reply(400, { error: 'Invalid request' }) }
   if (input?.action === 'login') {
     if (!ownerKeyValid(input.key) || !equal(input.key, key)) return reply(401, { error: 'Invalid owner access key' })
+    return reply(200, { authenticated: true }, { 'Set-Cookie': cookie(issueSession(key), SESSION_SECONDS) })
+  }
+  if (input?.action === 'login-launch') {
+    if (!verifyLaunchProof(key, input.proof, new URL(request.url).origin)) return reply(401, { error: 'Launch proof expired or invalid. Run the local launcher again.' })
     return reply(200, { authenticated: true }, { 'Set-Cookie': cookie(issueSession(key), SESSION_SECONDS) })
   }
   if (input?.action === 'logout') return reply(200, { authenticated: false }, { 'Set-Cookie': cookie('', 0) })

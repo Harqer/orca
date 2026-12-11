@@ -27,3 +27,14 @@ node --test config/scripts/cloud/daytona/website-control.test.mjs
 ```
 
 End-to-end: sign in, import a small project, create a terminal, verify the files and terminal working directory are inside Daytona, reload the website, and verify the same project is restored. Pause and reconnect to prove persistence. Authenticate native Codex separately inside the cloud terminal, then verify streaming. This integration does not add provider credits or guarantee free compute.
+
+## Launch from your Linux computer without copying the key
+
+With the existing .env in the repository root:
+
+```bash
+chmod 600 ~/agentic-ide/.env
+node ~/agentic-ide/config/scripts/cloud/daytona/launch.mjs
+```
+
+The launcher reads the owner key locally using Node's dotenv parser and opens the stable website using a 90-second, audience-bound HMAC assertion. The long-lived key never enters the URL or the browser. The assertion is a short-lived bearer credential (not guaranteed single-use); do not share launch links. The app immediately removes the fragment and exchanges it for the existing secure HttpOnly cookie. Vercel preview protection remains in force. If Vercel requires interactive login and the assertion expires, rerun the launcher after Vercel sign-in. Manual owner login still works on other devices. No local runtime server or agent process is required.

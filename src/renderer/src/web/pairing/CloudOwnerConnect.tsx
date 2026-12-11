@@ -2,11 +2,22 @@ import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { rememberCloudPreview } from './cloud-preview-credential'
-import { parseWebPairingInput } from './web-pairing'
+import { clearPairingInputFromAddressBar, parseWebPairingInput } from './web-pairing'
 import { createStoredWebRuntimeEnvironment, readStoredWebRuntimeEnvironment, saveStoredWebRuntimeEnvironment } from './web-runtime-environment'
 import { closeActiveRuntimeClients } from '../runtime/client/web-runtime-session'
 
 export const IS_HOSTED_CLOUD = import.meta.env.VITE_AGENTIC_CLOUD === '1'
+
+// Capture at module startup, before rendering or the generic pairing URL cleanup.
+// Keep the short-lived assertion only in memory; never put it in storage or logs.
+let initialLaunchProof: string | null = null
+if (IS_HOSTED_CLOUD && typeof window !== 'undefined') {
+  const proof = new URLSearchParams(window.location.hash.slice(1)).get('owner-launch')
+  if (proof !== null) {
+    clearPairingInputFromAddressBar()
+    if (/^\d{1,12}\.[a-f0-9]{32}\.[a-f0-9]{64}$/.test(proof)) initialLaunchProof = proof
+  }
+}
 
 export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }): React.JSX.Element {
   const [state, setState] = useState<'checking' | 'login' | 'connecting' | 'failed'>('checking')
@@ -49,7 +60,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
     }
     throw new Error('Cloud runtime is still starting. Retry connection.')
   }
-  const start = async (loginKey?: string): Promise<void> => {
+  const start = async (loginKey?: string, launchProof?: string): Promise<void> => {
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
@@ -70,7 +81,15 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
         const response = await fetch('/api/cloud', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
         const result = await response.json()
         if (!response.ok) throw new Error(result.error ?? 'Cloud configuration unavailable')
-        if (!result.authenticated) { setMessage('Sign in to your private workspace.'); setState('login'); return }
+        if (!result.authenticated) {
+          if (!launchProof) { setMessage('Sign in to your private workspace.'); setState('login'); return }
+          const exchange = await fetch('/api/cloud', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'login-launch', proof: launchProof }), signal: controller.signal })
+          if (!exchange.ok) {
+            setMessage('Launch authorization expired or was refused. Run the local launcher again, or sign in manually.')
+            setState('login')
+            return
+          }
+        }
       }
       await connect(controller.signal)
     } catch (error) {
@@ -91,7 +110,9 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
     } catch (error) { setDiagnostic(error instanceof Error ? error.message : 'Inspection unavailable.') }
   }
   useEffect(() => {
-    void start()
+    const proof = initialLaunchProof
+    initialLaunchProof = null
+    void start(undefined, proof ?? undefined)
     return () => active.current?.abort()
     // Startup is one bounded attempt; do not continuously wake idle compute.
     // eslint-disable-next-line react-hooks/exhaustive-deps
