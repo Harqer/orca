@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import process from 'node:process'
+import { nativePreviewAddress, attachPreviewCredential, summarizeNativeStatus } from './native-pairing.mjs'
 
 const port = 6768
 const mode = process.argv[2] ?? 'inspect'
@@ -87,11 +88,13 @@ async function existingRuntimePaths() {
 async function nativeHealth(cli) {
   stage = 'verify native runtime status'
   const status = JSON.parse(await run(cli + ' status --json', 30))
-  if (!status.ok || !status.result?.runtimeId) throw new Error('Invalid native status')
+  const health = summarizeNativeStatus(status)
+  console.log('Native CLI health:', JSON.stringify(health))
+  if (!health.reachable || !health.hasRuntimeId) throw new Error('Native runtime unreachable')
   stage = 'read native project catalog'
   const catalog = JSON.parse(await run(cli + ' repo list --json', 30))
   if (!catalog.ok || !Array.isArray(catalog.result?.repos)) throw new Error('Invalid native project catalog')
-  console.log('Native runtime verified; graph:', status.result.graphStatus)
+  console.log('Native runtime verified; graph:', health.graph)
   console.log('Registered projects:', catalog.result.repos.length)
   if (!catalog.result.repos.length) console.log('The catalog is genuinely empty. Import or clone a project in the browser.')
 }
@@ -115,7 +118,7 @@ async function connectExistingRuntime() {
     const launch = 'umask 077; ' + toolPath + 'cd ' + quote(root) +
       ' && export ORCA_USER_DATA=' + quote(profile + '/state') +
       ' && exec "$(pwd)/out/runtimes/node-$(cat out/orcad/.runtime-node)/bin/node" out/orcad/orcad-server.js --port ' + port +
-      ' --bind 0.0.0.0 --project-root ' + quote(root) + ' --pairing-address ' + quote(address.href) +
+      ' --bind 0.0.0.0 --project-root ' + quote(root) + ' --pairing-address ' + quote(nativePreviewAddress(address).href) +
       ' --recipe-json >' + quote(profile + '/recipe.json') + ' 2>' + quote(profile + '/serve.log')
     // Clear only the previous readiness receipt, not the persistent runtime profile.
     await run('rm -f ' + quote(profile + '/recipe.json'))
@@ -133,13 +136,9 @@ async function connectExistingRuntime() {
   await nativeHealth(cli)
   stage = 'renew native pairing'
   // The native CLI creates a fresh access link on the running server, preserving its identity and sessions.
-  const pair = JSON.parse(await run(cli + ' pair --address ' + quote(address.href) + ' --rotate --json', 30))
+  const pair = JSON.parse(await run(cli + ' pair --address ' + quote(nativePreviewAddress(address).href) + ' --rotate --json', 30))
   if (!pair.ok || !pair.result?.available || pair.result.scope !== 'runtime') throw new Error('Native pairing failed')
-  const pairingCode = pair.result.pairingUrl
-  const code = pairingCode.startsWith('orca://') ? new URL(pairingCode).searchParams.get('code') : pairingCode
-  if (!code) throw new Error('Missing native pairing code')
-  const offer = JSON.parse(Buffer.from(code, 'base64url').toString('utf8'))
-  if (offer.scope !== 'runtime' || new URL(offer.endpoint).href !== address.href) throw new Error('Native pairing did not preserve private preview authentication')
+  const pairingCode = attachPreviewCredential(pair.result.pairingUrl, address)
   stage = 'verify external WebSocket upgrade'
   // This is a network reachability probe, not a successful native RPC authentication.
   await new Promise((resolve, reject) => {

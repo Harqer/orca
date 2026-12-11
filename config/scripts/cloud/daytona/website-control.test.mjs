@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { handleCloudRequest, issueSession, verifySession, validateOffer, decodeProcessOutput, connect } from './website-control.mjs'
+import { nativePreviewAddress, attachPreviewCredential, summarizeNativeStatus } from './native-pairing.mjs'
 const key = 'a'.repeat(64)
 const env = { AGENTIC_OWNER_KEY: key, DAYTONA_API_KEY: 'server-only-test-key', DAYTONA_SANDBOX_ID: 'sbx_test' }
 const origin = 'https://ide.example'
@@ -28,9 +29,9 @@ test('expired and tampered cookies are refused', () => {
 })
 test('pairing must point to the issued private websocket endpoint', () => {
   const address = new URL('wss://example.com/?daytona_token=preview')
-  const offer = { v: 2, scope: 'runtime', endpoint: address.href, deviceToken: 'token', publicKeyB64: 'key' }
+  const offer = { v: 2, scope: 'runtime', endpoint: nativePreviewAddress(address).href, deviceToken: 'token', publicKeyB64: 'key' }
   const encode = o => Buffer.from(JSON.stringify(o)).toString('base64url')
-  assert.equal(validateOffer(encode(offer), address), encode(offer))
+  assert.deepEqual(JSON.parse(Buffer.from(validateOffer(encode(offer), address), 'base64url')), { ...offer, endpoint: address.href })
   assert.throws(() => validateOffer(encode({ ...offer, endpoint: 'ws://localhost:6768' }), address))
 })
 
@@ -61,7 +62,9 @@ const sandboxBase = 'https://api.daytona.com/sandboxes/sbx_test'
 const toolboxBase = 'https://toolbox.example/sbx_test'
 const previewUrl = 'https://6768-sbx_test.preview.example/'
 const previewEndpoint = 'wss://6768-sbx_test.preview.example/?daytona_token=preview-test'
-const offerCode = Buffer.from(JSON.stringify({v: 2, scope: 'runtime', endpoint: previewEndpoint, deviceToken: 'native-test', publicKeyB64: 'host-test'})).toString('base64url')
+const nativeOffer = {v: 2, scope: 'runtime', endpoint: nativePreviewAddress(previewEndpoint).href, deviceToken: 'native-test', publicKeyB64: 'host-test'}
+const offerCode = Buffer.from(JSON.stringify(nativeOffer)).toString('base64url')
+const browserOfferCode = Buffer.from(JSON.stringify({...nativeOffer, endpoint:previewEndpoint})).toString('base64url')
 const expiry = new Date(Date.now() + 3600000).toISOString()
 function providerFixture({state = 'running', privatePort = true, processFails = false, runningRuntime = true, wakeStatus = 202} = {}) {
   const calls = []
@@ -81,6 +84,7 @@ function providerFixture({state = 'running', privatePort = true, processFails = 
     if (url === toolboxBase + '/processes?waitMs=8000&logs=text' && method === 'POST') {
       assert.equal(credential, 'Bearer exec-test')
       assert.match(body.shellCommand, /pair --address/)
+      assert.ok(!body.shellCommand.includes('daytona_token'))
       return json({id: 'proc1', state: 'terminal', reason: 'exited', exitCode: processFails ? 1 : 0, logs: {eof: true, truncatedHead: false, nextCursor: 'end', frames: [{channel: 'stdout', data: JSON.stringify({ok: true, result: {available: true, scope: 'runtime', pairingUrl: 'orca://pair?code=' + offerCode}})}]}}, 201)
     }
     if (url === toolboxBase + '/processes/proc1' && method === 'DELETE') return new Response(null, {status: 204})
@@ -122,7 +126,7 @@ test('paused diagnostic and passive renewal never wake compute', async () => {
 test('running workspace returns native pairing, not the project or execution key', async () => {
   const f = providerFixture()
   const result = await connect(env, f)
-  assert.deepEqual(result, {pairing:offerCode, expiresAt:expiry})
+  assert.deepEqual(result, {pairing:browserOfferCode, expiresAt:expiry})
   assert.equal(f.calls.filter(c => c.url.startsWith(toolboxBase)).length, 2)
   assert.ok(f.calls.filter(c => c.url.startsWith(toolboxBase)).every(c => c.credential === 'Bearer exec-test'))
   assert.ok(!JSON.stringify(result).includes(env.DAYTONA_API_KEY))
@@ -164,4 +168,21 @@ test('read-only inspection requires a valid owner cookie', async () => {
   const result = await handleCloudRequest(request({action:'inspect'},cookie),env,handler)
   assert.deepEqual(await result.json(),{sandboxState:'paused',persistent:true})
   assert.equal(f.calls.length,1)
+})
+
+test('long Daytona port token never enters the native 512-character address', () => {
+  const address = new URL(previewUrl.replace('https:', 'wss:'))
+  address.searchParams.set('daytona_token', 'x'.repeat(2048))
+  assert.ok(address.href.length > 512)
+  assert.ok(nativePreviewAddress(address).href.length <= 512)
+  const result = JSON.parse(Buffer.from(attachPreviewCredential(offerCode, address), 'base64url'))
+  assert.equal(result.endpoint, address.href)
+  assert.equal(result.publicKeyB64, nativeOffer.publicKeyB64)
+  assert.equal(result.deviceToken, nativeOffer.deviceToken)
+})
+test('native CLI status uses nested runtime and graph fields', () => {
+  const status = {ok:true,result:{app:{running:true},runtime:{reachable:true,state:'ready',runtimeId:'host'},graph:{state:'ready'}}}
+  assert.deepEqual(summarizeNativeStatus(status),{reachable:true,state:'ready',graph:'ready',running:true,hasRuntimeId:true})
+  assert.equal(summarizeNativeStatus({ok:true,result:{app:{running:false},runtime:{reachable:false,state:'stale_bootstrap',runtimeId:null},graph:{state:'not_running'}}}).reachable,false)
+  assert.throws(() => summarizeNativeStatus({ok:true,result:{runtimeId:'host'}}))
 })

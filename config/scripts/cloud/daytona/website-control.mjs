@@ -1,5 +1,6 @@
 // Server-only control plane. No browser-selected sandbox, shell command or provider key.
 import { createHmac, timingSafeEqual } from 'node:crypto'
+import { nativePreviewAddress, attachPreviewCredential } from './native-pairing.mjs'
 const PORT = 6768
 const API = 'https://api.daytona.com'
 const COOKIE = '__Host-agentic-owner'
@@ -42,12 +43,8 @@ function secureUrl(raw) {
   return url
 }
 export function validateOffer(pairingUrl, address) {
-  const code = pairingUrl.startsWith('orca://') ? new URL(pairingUrl).searchParams.get('code') : pairingUrl
-  if (!code || code.length > 32768) throw new ControlError('Native pairing unavailable')
-  const offer = JSON.parse(Buffer.from(code, 'base64url').toString('utf8'))
-  if (offer.v !== 2 || offer.scope !== 'runtime' || !offer.deviceToken || !offer.publicKeyB64 ||
-    new URL(offer.endpoint).href !== address.href) throw new ControlError('Native pairing endpoint mismatch')
-  return code
+  try { return attachPreviewCredential(pairingUrl, address) }
+  catch { throw new ControlError('Native pairing endpoint mismatch') }
 }
 async function call(url, credential, stage, method = 'GET', body, fetchImpl = fetch) {
   const started = Date.now()
@@ -124,10 +121,18 @@ export async function connect(env, { refreshOnly = false, inspectOnly = false, f
     const proc = await tool('/processes?waitMs=8000&logs=text', stage, 'POST', { kind: 'exec', shellCommand, timeoutMs: 10000 })
     if (typeof proc.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(proc.id)) throw new ControlError(stage)
     try {
-      if (proc.exitCode !== 0 || proc.reason !== 'exited') throw new ControlError(stage)
       const page = proc.logs?.eof === true ? proc.logs : await tool('/processes/' + encodeURIComponent(proc.id) + '/logs', stage)
       const stdout = decodeProcessOutput(page)
-      return JSON.parse(stdout)
+      let result
+      try { result = JSON.parse(stdout) } catch { throw new ControlError(stage + ' — invalid native CLI response (exit ' + (Number.isInteger(proc.exitCode) ? proc.exitCode : 'unknown') + ')') }
+      if (proc.exitCode !== 0 || proc.reason !== 'exited') {
+        // Only allow known diagnostic codes, never log raw output, URLs or provider tokens.
+        const rawCode = result?.error?.code ?? result?.result?.reason
+        const codes = ['invalid_argument','runtime_unavailable','runtime_access_denied','invalid_advertised_endpoint','forbidden','method_not_found','runtime_error','not_running','pairing_unavailable']
+        const code = codes.includes(rawCode) ? rawCode : 'unclassified'
+        throw new ControlError(stage + ' — native CLI ' + code + ' (exit ' + (Number.isInteger(proc.exitCode) ? proc.exitCode : 'unknown') + ')')
+      }
+      return result
     } finally {
       if (proc.state === 'terminal') await tool('/processes/' + encodeURIComponent(proc.id), 'Clean temporary process output', 'DELETE').catch(() => {})
     }
@@ -136,7 +141,7 @@ export async function connect(env, { refreshOnly = false, inspectOnly = false, f
   let pair
   try {
     // The browser verifies status, catalog and UI itself. One CLI call is sufficient to establish pairing.
-    pair = await run(cli + ' pair --address ' + quote(address.href) + ' --rotate --json', 'Renew native pairing')
+    pair = await run(cli + ' pair --address ' + quote(nativePreviewAddress(address).href) + ' --rotate --json', 'Renew native pairing')
   } catch (error) {
     console.warn('[cloud] Native pairing unavailable; inspecting runtime process')
     // Do not start a second process while the existing native runtime owns its profile.
@@ -150,7 +155,7 @@ export async function connect(env, { refreshOnly = false, inspectOnly = false, f
       const launch = 'umask 077; export PATH="$HOME/.agentic-ide-tools/node_modules/.bin:$PATH"; ' +
         'cd "$HOME/agentic-ide-source" && export ORCA_USER_DATA="$HOME/agentic-ide-bootstrap/state" && ' +
         'exec "$(pwd)/out/runtimes/node-$(cat out/orcad/.runtime-node)/bin/node" out/orcad/orcad-server.js ' +
-        '--port 6768 --bind 0.0.0.0 --project-root "$PWD" --pairing-address ' + quote(address.href) +
+        '--port 6768 --bind 0.0.0.0 --project-root "$PWD" --pairing-address ' + quote(nativePreviewAddress(address).href) +
         ' --recipe-json >"$HOME/agentic-ide-bootstrap/recipe.json" 2>"$HOME/agentic-ide-bootstrap/serve.log"'
       try {
         await tool('/processes', 'Start existing compiled runtime', 'POST', { kind: 'exec', shellCommand: launch, name: 'agentic-ide-runtime', tag: 'agentic-ide-runtime', keepLogs: 'none' })
