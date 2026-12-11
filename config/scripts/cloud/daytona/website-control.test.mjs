@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { handleCloudRequest, issueSession, verifySession, validateOffer, decodeProcessOutput } from './website-control.mjs'
+import { handleCloudRequest, issueSession, verifySession, validateOffer, decodeProcessOutput, connect } from './website-control.mjs'
 const key = 'a'.repeat(64)
 const env = { AGENTIC_OWNER_KEY: key, DAYTONA_API_KEY: 'server-only-test-key', DAYTONA_SANDBOX_ID: 'sbx_test' }
 const origin = 'https://ide.example'
@@ -55,4 +55,113 @@ test('preview renewal is authenticated, same-origin, and does not request resume
   assert.equal(response.status, 200)
   assert.equal(calls, 1)
   assert.equal(response.headers.get('cache-control'), 'no-store')
+})
+
+const sandboxBase = 'https://api.daytona.com/sandboxes/sbx_test'
+const toolboxBase = 'https://toolbox.example/sbx_test'
+const previewUrl = 'https://6768-sbx_test.preview.example/'
+const previewEndpoint = 'wss://6768-sbx_test.preview.example/?daytona_token=preview-test'
+const offerCode = Buffer.from(JSON.stringify({v: 2, scope: 'runtime', endpoint: previewEndpoint, deviceToken: 'native-test', publicKeyB64: 'host-test'})).toString('base64url')
+const expiry = new Date(Date.now() + 3600000).toISOString()
+function providerFixture({state = 'running', privatePort = true, processFails = false, runningRuntime = true, wakeStatus = 202} = {}) {
+  const calls = []
+  const fetchImpl = async (url, options) => {
+    const method = options.method
+    const body = options.body ? JSON.parse(options.body) : undefined
+    const credential = options.headers.Authorization
+    calls.push({url, method, body, credential})
+    const json = (value, status = 200) => Response.json(value, {status})
+    if (url === sandboxBase && method === 'GET') return json({id: 'sbx_test', class: 'linux', persistent: true, status: state, toolbox_proxy_url: 'https://toolbox.example'})
+    if ([sandboxBase + '/resume', sandboxBase + '/start'].includes(url) && method === 'POST') return json({}, wakeStatus)
+    if (url === sandboxBase + '/ports/6768' && ['GET','PUT'].includes(method)) return json({port: 6768, public: !privatePort, url: previewUrl})
+    if (url === sandboxBase + '/access-token' && method === 'POST') {
+      const preview = body.operations.length === 0
+      return json({access_token: preview ? 'preview-test' : 'exec-test', operations: body.operations, ports: body.ports, expires_at: expiry}, 201)
+    }
+    if (url === toolboxBase + '/processes?waitMs=8000&logs=text' && method === 'POST') {
+      assert.equal(credential, 'Bearer exec-test')
+      assert.match(body.shellCommand, /pair --address/)
+      return json({id: 'proc1', state: 'terminal', reason: 'exited', exitCode: processFails ? 1 : 0, logs: {eof: true, truncatedHead: false, nextCursor: 'end', frames: [{channel: 'stdout', data: JSON.stringify({ok: true, result: {available: true, scope: 'runtime', pairingUrl: 'orca://pair?code=' + offerCode}})}]}}, 201)
+    }
+    if (url === toolboxBase + '/processes/proc1' && method === 'DELETE') return new Response(null, {status: 204})
+    if (url === toolboxBase + '/processes?state=running') return json({items: runningRuntime ? [{tag: 'agentic-ide-runtime'}] : []})
+    if (url === toolboxBase + '/processes' && method === 'POST') {
+      assert.equal(body.name, 'agentic-ide-runtime')
+      assert.match(body.shellCommand, /orcad-server\.js/)
+      return json({id: 'runtime1', state: 'running'}, 201)
+    }
+    assert.fail('Unexpected provider route ' + method + ' ' + url)
+  }
+  return {calls, fetchImpl}
+}
+test('paused workspace is resumed, never restarted or recreated', async () => {
+  const f = providerFixture({state: 'paused'})
+  const result = await connect(env, f)
+  assert.equal(result.pending, true)
+  assert.deepEqual(f.calls.map(c => [c.method, c.url]), [['GET',sandboxBase],['POST',sandboxBase + '/resume']])
+})
+test('stopped persistent workspace is started, not recreated', async () => {
+  const f = providerFixture({state: 'stopped'})
+  assert.equal((await connect(env, f)).pending, true)
+  assert.equal(f.calls.at(-1).url, sandboxBase + '/start')
+})
+test('transitional states do not issue duplicate wake requests', async () => {
+  for (const state of ['queued','pending','assigned','booting','pausing','stopping']) {
+    const f = providerFixture({state})
+    assert.equal((await connect(env, f)).pending, true)
+    assert.equal(f.calls.length, 1)
+  }
+})
+test('paused diagnostic and passive renewal never wake compute', async () => {
+  const f = providerFixture({state: 'paused'})
+  assert.deepEqual(await connect(env, {...f, inspectOnly: true}), {sandboxState:'paused', persistent:true})
+  await assert.rejects(connect(env, {...f, refreshOnly: true}), /paused or unavailable/)
+  assert.equal(f.calls.length, 2)
+  assert.ok(f.calls.every(c => c.method === 'GET'))
+})
+test('running workspace returns native pairing, not the project or execution key', async () => {
+  const f = providerFixture()
+  const result = await connect(env, f)
+  assert.deepEqual(result, {pairing:offerCode, expiresAt:expiry})
+  assert.equal(f.calls.filter(c => c.url.startsWith(toolboxBase)).length, 2)
+  assert.ok(f.calls.filter(c => c.url.startsWith(toolboxBase)).every(c => c.credential === 'Bearer exec-test'))
+  assert.ok(!JSON.stringify(result).includes(env.DAYTONA_API_KEY))
+  assert.ok(!JSON.stringify(result).includes('exec-test'))
+})
+test('preview refresh does not execute native commands or change port configuration', async () => {
+  const f = providerFixture()
+  assert.deepEqual(await connect(env, {...f, refreshOnly:true}), {endpoint:previewEndpoint, expiresAt:expiry})
+  assert.ok(!f.calls.some(c => c.url.startsWith(toolboxBase) || c.method === 'PUT'))
+  assert.deepEqual(f.calls.find(c => c.url.endsWith('/access-token')).body.operations, [])
+})
+test('public preview or unavailable native pairing fails closed', async () => {
+  const publicPort = providerFixture({privatePort:false})
+  await assert.rejects(connect(env, publicPort), /Private preview verification failed/)
+  assert.ok(!publicPort.calls.some(c => c.url.startsWith(toolboxBase)))
+  const failed = providerFixture({processFails:true})
+  await assert.rejects(connect(env, failed), /Renew native pairing/)
+  assert.ok(!failed.calls.some(c => c.url === toolboxBase + '/processes' && c.method === 'POST'))
+})
+test('restart of missing native runtime uses same profile and only once per request', async () => {
+  const f = providerFixture({processFails:true, runningRuntime:false})
+  assert.equal((await connect(env, f)).pending,true)
+  const starts = f.calls.filter(c => c.url === toolboxBase + '/processes' && c.method === 'POST')
+  assert.equal(starts.length,1)
+  assert.match(starts[0].body.shellCommand, /agentic-ide-bootstrap\/state/)
+})
+test('provider budget refusal does not retry or attempt another sandbox', async () => {
+  const f = providerFixture({state:'paused',wakeStatus:402})
+  await assert.rejects(connect(env,f), /HTTP 402/)
+  assert.equal(f.calls.length,2)
+})
+test('read-only inspection requires a valid owner cookie', async () => {
+  const f = providerFixture({state:'paused'})
+  const handler = (e, options) => connect(e,{...options,fetchImpl:f.fetchImpl})
+  assert.equal((await handleCloudRequest(request({action:'inspect'}),env,handler)).status,401)
+  assert.equal(f.calls.length,0)
+  const login = await handleCloudRequest(request({action:'login',key}),env,handler)
+  const cookie = login.headers.get('set-cookie').split(';')[0]
+  const result = await handleCloudRequest(request({action:'inspect'},cookie),env,handler)
+  assert.deepEqual(await result.json(),{sandboxState:'paused',persistent:true})
+  assert.equal(f.calls.length,1)
 })

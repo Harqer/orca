@@ -49,11 +49,11 @@ export function validateOffer(pairingUrl, address) {
     new URL(offer.endpoint).href !== address.href) throw new ControlError('Native pairing endpoint mismatch')
   return code
 }
-async function call(url, credential, stage, method = 'GET', body) {
+async function call(url, credential, stage, method = 'GET', body, fetchImpl = fetch) {
   const started = Date.now()
   let response
   try {
-    response = await fetch(url, {
+    response = await fetchImpl(url, {
     method, headers: { Authorization: 'Bearer ' + credential, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(12000)
@@ -63,7 +63,10 @@ async function call(url, credential, stage, method = 'GET', body) {
     throw new ControlError(stage + ' — provider request timed out or failed', 504)
   }
   console.info('[cloud] ' + stage + ' HTTP ' + response.status + ' in ' + (Date.now() - started) + 'ms')
-  if (!response.ok) throw new ControlError(stage + ' — HTTP ' + response.status, response.status === 409 ? 409 : 502)
+  if (!response.ok) {
+    const status = [402, 409, 429, 503].includes(response.status) ? response.status : 502
+    throw new ControlError(stage + ' — HTTP ' + response.status, status)
+  }
   if (response.status === 204) return null
   return response.json()
 }
@@ -74,13 +77,17 @@ export function decodeProcessOutput(page) {
   }
   return page.frames.filter(frame => frame.channel === 'stdout').map(frame => frame.data).join('')
 }
-export async function connect(env, { refreshOnly = false } = {}) {
+export async function connect(env, { refreshOnly = false, inspectOnly = false, fetchImpl = fetch } = {}) {
   const id = env.DAYTONA_SANDBOX_ID
   if (!/^sbx_[A-Za-z0-9_-]+$/.test(id ?? '') || !env.DAYTONA_API_KEY) throw new ControlError('Cloud configuration missing', 503)
   const base = API + '/sandboxes/' + encodeURIComponent(id)
-  const api = (path, stage, method, body) => call(base + path, env.DAYTONA_API_KEY, stage, method, body)
+  const api = (path, stage, method, body) => call(base + path, env.DAYTONA_API_KEY, stage, method, body, fetchImpl)
   let sandbox = await api('', 'Read existing sandbox')
   if (sandbox.id !== id || sandbox.persistent !== true || sandbox.class !== 'linux') throw new ControlError('Unexpected sandbox identity')
+  if (inspectOnly) {
+    // A diagnostic is read-only, including when the sandbox is paused.
+    return { sandboxState: sandbox.status, persistent: true }
+  }
   if (refreshOnly && sandbox.status !== 'running') {
     throw new ControlError('Workspace is paused or unavailable. Reconnect to resume it.', 409)
   }
@@ -108,9 +115,11 @@ export async function connect(env, { refreshOnly = false } = {}) {
   address.searchParams.set('daytona_token', access.access_token)
   if (access.operations?.length !== 0 || access.ports?.length !== 1 || access.ports[0] !== PORT || !Number.isFinite(Date.parse(access.expires_at))) throw new ControlError('Preview credential scope invalid')
   if (refreshOnly) return { endpoint: address.href, expiresAt: access.expires_at }
-  if (typeof execToken?.access_token !== 'string' || !execToken.access_token) throw new ControlError('Invalid execution credential')
+  if (typeof execToken?.access_token !== 'string' || !execToken.access_token ||
+    execToken.operations?.length !== 1 || execToken.operations[0] !== 'toolbox:exec' ||
+    execToken.ports?.length !== 0) throw new ControlError('Invalid execution credential')
   const toolbox = secureUrl(sandbox.toolbox_proxy_url).href.replace(/\/$/, '') + '/' + encodeURIComponent(id)
-  const tool = (path, stage, method, body) => call(toolbox + path, execToken.access_token, stage, method, body)
+  const tool = (path, stage, method, body) => call(toolbox + path, execToken.access_token, stage, method, body, fetchImpl)
   async function run(shellCommand, stage) {
     const proc = await tool('/processes?waitMs=8000&logs=text', stage, 'POST', { kind: 'exec', shellCommand, timeoutMs: 10000 })
     if (typeof proc.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(proc.id)) throw new ControlError(stage)
@@ -175,9 +184,9 @@ export async function handleCloudRequest(request, env = process.env, connectRunt
   }
   if (input?.action === 'logout') return reply(200, { authenticated: false }, { 'Set-Cookie': cookie('', 0) })
   if (!verifySession(key, readCookie(request))) return reply(401, { error: 'Sign in first' })
-  if (input?.action !== 'connect' && input?.action !== 'refresh-preview') return reply(400, { error: 'Unknown action' })
+  if (input?.action !== 'connect' && input?.action !== 'refresh-preview' && input?.action !== 'inspect') return reply(400, { error: 'Unknown action' })
   try {
-    const result = await connectRuntime(env, { refreshOnly: input.action === 'refresh-preview' })
+    const result = await connectRuntime(env, { refreshOnly: input.action === 'refresh-preview', ...(input.action === 'inspect' ? { inspectOnly: true } : {}) })
     return reply(result.pending ? 202 : 200, result)
   } catch (error) {
     // Never return provider errors, process output, stack traces or URLs containing credentials.

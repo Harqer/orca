@@ -11,6 +11,7 @@ export const IS_HOSTED_CLOUD = import.meta.env.VITE_AGENTIC_CLOUD === '1'
 export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }): React.JSX.Element {
   const [state, setState] = useState<'checking' | 'login' | 'connecting' | 'failed'>('checking')
   const [key, setKey] = useState('')
+  const [diagnostic, setDiagnostic] = useState<string | null>(null)
   const [message, setMessage] = useState('Checking owner session…')
   const active = useRef<AbortController | null>(null)
   const connect = async (signal: AbortSignal): Promise<void> => {
@@ -18,7 +19,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
     const deadline = Date.now() + 180_000
     for (let attempt = 0; attempt < 45 && Date.now() < deadline; attempt++) {
       setMessage('Connecting to your private cloud workspace…')
-      const response = await fetch('/api/cloud', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'connect' }), signal })
+      const response = await fetch('/api/cloud', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'connect' }), signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]) })
       const result = await response.json().catch(() => ({ error: 'Cloud gateway did not return a valid response. Retry or sign in to Vercel again.' }))
       if (response.status === 401) { setMessage('Your website session expired. Sign in again.'); setState('login'); return }
       if (response.status === 202) {
@@ -27,6 +28,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
         signal.throwIfAborted()
         continue
       }
+      if (response.status === 402) throw new Error('Daytona refused to start the workspace because of its billing or budget policy. No replacement sandbox was created.')
       if ([429, 502, 503, 504].includes(response.status) && attempt < 2) {
         setMessage(result.error ?? 'Cloud service is temporarily unavailable; retrying…')
         await new Promise<void>(resolve => setTimeout(resolve, 4000))
@@ -34,7 +36,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
         continue
       }
       if (!response.ok) throw new Error(result.error ?? 'Cloud connection failed')
-      const offer = parseWebPairingInput(result.pairing)
+      const offer = typeof result.pairing === 'string' ? parseWebPairingInput(result.pairing) : null
       if (!offer || offer.scope !== 'runtime' || !offer.endpoint.startsWith('wss://')) throw new Error('Invalid cloud pairing')
       signal.throwIfAborted()
       rememberCloudPreview(offer.endpoint, result.expiresAt)
@@ -51,6 +53,7 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
+    setDiagnostic(null)
     setMessage('Checking owner access…')
     setState('checking')
     try {
@@ -77,6 +80,16 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
       }
     }
   }
+  const inspect = async (): Promise<void> => {
+    setDiagnostic('Checking existing sandbox without waking it…')
+    try {
+      const response = await fetch('/api/cloud', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'inspect' }), signal: AbortSignal.timeout(20_000) })
+      const result = await response.json()
+      if (response.status === 401) { setState('login'); setMessage('Sign in again to inspect your workspace.'); setDiagnostic(null); return }
+      if (!response.ok) throw new Error(result.error ?? 'Inspection failed')
+      setDiagnostic('Daytona sandbox: ' + result.sandboxState + '. Persistent storage: enabled. Inspection does not start compute.')
+    } catch (error) { setDiagnostic(error instanceof Error ? error.message : 'Inspection unavailable.') }
+  }
   useEffect(() => {
     void start()
     return () => active.current?.abort()
@@ -93,7 +106,8 @@ export function CloudOwnerConnect({ onConnected }: { onConnected: () => void }):
           <Input id="agentic-owner-key" type="password" autoComplete="current-password" value={key} onChange={event => setKey(event.target.value)} required />
           <Button className="w-full" type="submit" disabled={!/^[a-f0-9]{64}$/.test(key)}>Sign in and open workspace</Button>
         </form>}
-        {state === 'failed' && <Button className="w-full" onClick={() => void start()}>Retry connection</Button>}
+        {state === 'failed' && <div className="space-y-2"><Button className="w-full" onClick={() => void start()}>Retry connection</Button><Button className="w-full" variant="outline" onClick={() => void inspect()}>Check sandbox status (does not wake)</Button></div>}
+        {diagnostic && <p role="status" className="text-xs text-muted-foreground">{diagnostic}</p>}
         <p className="text-xs text-muted-foreground">Your workspace runs remotely. Idle compute can pause without deleting project files.</p>
       </div>
     </div>
