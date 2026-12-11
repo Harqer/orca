@@ -10,6 +10,7 @@ import { upsertAddedRepoWithProjectHostSetup } from '../completion/add-repo-stor
 import { worktreeRefreshOptions } from '../host-selection/add-repo-runtime-owner'
 import { planBrowserProjectUpload, uploadBrowserProject } from './browser-project-upload'
 import { IS_HOSTED_CLOUD } from '@/web/pairing/CloudOwnerConnect'
+import type { Repo } from '../../../../../../shared/repository/repo-types'
 
 export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, onClone, onCreate }: {
   environmentId: string
@@ -26,6 +27,8 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
   const [error, setError] = useState<string | null>(null)
   const partialPath = useRef<string | null>(null)
   const mounted = useRef(false)
+  const rollbackConfirmed = useRef<boolean | null>(null)
+  const [savedRepo, setSavedRepo] = useState<Repo | null>(null)
   useEffect(() => {
     // Browser directory selection supplies relative paths, never desktop absolute paths.
     mounted.current = true
@@ -35,23 +38,26 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
     }
   }, [environmentId])
   const start = async (): Promise<void> => {
-    if (!plan || active.current) return
+    if ((!plan && !savedRepo) || active.current) return
     const controller = new AbortController()
     active.current = controller
     partialPath.current = null
+    rollbackConfirmed.current = null
     setBusy(true)
     setError(null)
     setProgress({ done: 0, bytes: 0 })
     try {
-      const repo = await uploadBrowserProject(environmentId, plan, {
+      const repo = savedRepo ?? await uploadBrowserProject(environmentId, plan!, {
         signal: controller.signal,
         onCreated: (created) => { partialPath.current = created.path },
+        onRollback: (confirmed) => { rollbackConfirmed.current = confirmed },
         onProgress: (done, bytes) => {
           if (!controller.signal.aborted) setProgress({ done, bytes })
         }
       })
       controller.signal.throwIfAborted()
       partialPath.current = null
+      setSavedRepo(repo)
       const added = upsertAddedRepoWithProjectHostSetup(repo, { runtimeEnvironmentId: environmentId }).repo
       const options = worktreeRefreshOptions(environmentId)
       await useAppStore.getState().fetchWorktrees(added.id, options)
@@ -72,7 +78,10 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
     } catch (cause) {
       const message = controller.signal.aborted ? 'Upload cancelled.' :
         cause instanceof Error ? cause.message : 'Project upload failed.'
-      const detail = partialPath.current ? ' Partial files may remain at ' + partialPath.current + '. No existing project was overwritten.' : ''
+      const detail = partialPath.current
+        ? ' Partial files may remain at ' + partialPath.current + '.' +
+          (rollbackConfirmed.current === true ? ' The incomplete project was unregistered.' : ' Catalog rollback was not confirmed; reconnect before retrying.')
+        : ''
       if (mounted.current && active.current === controller) {
         setError(message + detail)
       }
@@ -93,6 +102,7 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
         onChange={(event) => {
           try {
             setPlan(planBrowserProjectUpload(Array.from(event.target.files ?? [])))
+            setSavedRepo(null)
             setError(null)
           } catch (cause) {
             setPlan(null)
@@ -101,7 +111,7 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
           event.target.value = ''
         }}
       />
-      <Button type="button" variant="outline" disabled={busy} onClick={() => input.current?.click()}
+      <Button type="button" variant="outline" disabled={busy || Boolean(savedRepo)} onClick={() => input.current?.click()}
         className="h-24 w-full flex-col gap-2 border-dashed">
         <Upload className="size-6" />
         {plan ? 'Choose a different folder' : 'Choose project folder'}
@@ -121,10 +131,10 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       <div className="flex gap-2">
         <Button type="button" disabled={busy} onClick={() => {
-          if (plan) void start()
+          if (plan || savedRepo) void start()
           else input.current?.click()
         }} className="flex-1">
-          {busy ? 'Uploading…' : plan ? 'Upload project' : 'Select folder to upload'}
+          {busy ? 'Working…' : savedRepo ? 'Open saved project' : plan ? 'Upload project' : 'Select folder to upload'}
         </Button>
         {busy && <Button type="button" variant="outline" onClick={() => active.current?.abort()}>Cancel</Button>}
       </div>

@@ -99,7 +99,7 @@ export function useAddRepoCloneFlow({
     if (cloneStepAutoFilled) {
       setCloneStepAutoFilled(false)
     }
-  } else if (cloneDestinationAutoFill) {
+  } else if (!IS_HOSTED_CLOUD && cloneDestinationAutoFill) {
     // Late defaults may seed local destinations; remote clone paths remain user-entered.
     setCloneStepAutoFilled(true)
     setCloneDestination(cloneDestinationAutoFill.destination)

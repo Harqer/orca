@@ -63,6 +63,7 @@ export async function uploadBrowserProject(
     signal: AbortSignal
     onProgress: (done: number, bytes: number) => void
     onCreated: (repo: Repo) => void
+    onRollback?: (confirmed: boolean) => void
   }
 ): Promise<Repo> {
   const { captureWebFileMutationSession } = await import('@/web/preload-api/filesystem/web-filesystem-api')
@@ -93,8 +94,8 @@ export async function uploadBrowserProject(
   try {
     check()
     const detected = await call<{ worktrees: Worktree[] }>('worktree.detectedList', {
-    repo: repo.id, acceptRepoCatalogKind: true
-  }, 30_000)
+      repo: repo.id, acceptRepoCatalogKind: true
+    }, 30_000)
     const workspace = detected.worktrees.find((worktree) => worktree.path === repo.path)
     if (!workspace) throw new Error('The new folder has no runtime workspace.')
     const owner = { worktree: toRuntimeWorktreeSelector(workspace.id), expectedExecutionHostId: 'local' }
@@ -150,13 +151,16 @@ export async function uploadBrowserProject(
   } catch (error) {
     // The folder was created solely for this attempt. Unregister it on the same pinned
     // connection, but preserve any files on disk for recovery. Never follow a new host.
+    let rollbackConfirmed = false
     try {
       assertActiveEnvironment(environmentId)
-      await call('repo.rm', { repo: repo.id })
+      const result = await call<{ removed: boolean }>('repo.rm', { repo: repo.id })
+      rollbackConfirmed = result.removed === true
     } catch {
       // A lost connection makes rollback unconfirmed; the UI reports the partial path.
     } finally {
       invalidateRuntimeWorktreeCaches()
+      controls.onRollback?.(rollbackConfirmed)
     }
     throw error
   }
