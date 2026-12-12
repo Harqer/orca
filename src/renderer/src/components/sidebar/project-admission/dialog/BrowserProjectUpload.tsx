@@ -37,8 +37,8 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       active.current?.abort()
     }
   }, [environmentId])
-  const start = async (): Promise<void> => {
-    if ((!plan && !savedRepo) || active.current) return
+  const start = async (selection: { plan: NonNullable<typeof plan> } | { repo: Repo }): Promise<void> => {
+    if (active.current) return
     const controller = new AbortController()
     active.current = controller
     partialPath.current = null
@@ -47,7 +47,7 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
     setError(null)
     setProgress({ done: 0, bytes: 0 })
     try {
-      const repo = savedRepo ?? await uploadBrowserProject(environmentId, plan!, {
+      const repo = 'repo' in selection ? selection.repo : await uploadBrowserProject(environmentId, selection.plan, {
         signal: controller.signal,
         onCreated: (created) => { partialPath.current = created.path },
         onRollback: (confirmed) => { rollbackConfirmed.current = confirmed },
@@ -100,15 +100,18 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
         element?.setAttribute('webkitdirectory', '')
       }} type="file" multiple className="hidden" aria-label="Choose project folder"
         onChange={(event) => {
+          const files = Array.from(event.currentTarget.files ?? [])
+          event.currentTarget.value = ''
+          if (!files.length || active.current || savedRepo) return
           try {
-            setPlan(planBrowserProjectUpload(Array.from(event.target.files ?? [])))
-            setSavedRepo(null)
+            const selectedPlan = planBrowserProjectUpload(files)
+            setPlan(selectedPlan)
             setError(null)
+            void start({ plan: selectedPlan })
           } catch (cause) {
             setPlan(null)
             setError(cause instanceof Error ? cause.message : 'Invalid project folder.')
           }
-          event.target.value = ''
         }}
       />
       <Button type="button" variant="outline" disabled={busy || Boolean(savedRepo)} onClick={() => input.current?.click()}
@@ -131,10 +134,11 @@ export function BrowserProjectUpload({ environmentId, onComplete, onBrowseHost, 
       {error && <p role="alert" className="break-words text-sm text-destructive">{error}</p>}
       <div className="flex gap-2">
         <Button type="button" disabled={busy} onClick={() => {
-          if (plan || savedRepo) void start()
+          if (savedRepo) void start({ repo: savedRepo })
+          else if (plan) void start({ plan })
           else input.current?.click()
         }} className="flex-1">
-          {busy ? 'Working…' : savedRepo ? 'Open saved project' : plan ? 'Upload project' : 'Select folder to upload'}
+          {busy ? 'Working…' : savedRepo ? 'Open saved project' : plan ? 'Retry upload' : 'Select folder to upload'}
         </Button>
         {busy && <Button type="button" variant="outline" onClick={() => active.current?.abort()}>Cancel</Button>}
       </div>
