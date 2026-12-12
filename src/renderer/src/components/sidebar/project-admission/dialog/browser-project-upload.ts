@@ -62,6 +62,7 @@ export async function uploadBrowserProject(
   controls: {
     signal: AbortSignal
     onProgress: (done: number, bytes: number) => void
+    onStage?: (message: string) => void
     onCreated: (repo: Repo) => void
     onRollback?: (confirmed: boolean) => void
   }
@@ -73,14 +74,17 @@ export async function uploadBrowserProject(
     assertActiveEnvironment(environmentId)
   }
   check()
+  controls.onStage?.('Checking cloud connection…')
   const session = captureWebFileMutationSession()
   await session.assertMutationSupported({ pinConnection: true })
   const call = session.callRuntimeResult
+  controls.onStage?.('Resolving cloud project location…')
   const { parentPath } = await call<{ parentPath: string }>('repo.defaultCreateParent')
   check()
   // Always use a fresh directory. repo.create may otherwise return an existing registration.
   const name = (plan.root.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^\.+/, '') || 'project').slice(0, 64) +
     '-' + crypto.randomUUID().slice(0, 12)
+  controls.onStage?.('Creating new cloud project…')
   const created = await call<{ repo: Repo } | { error: string }>('repo.create', {
     parentPath, name, kind: 'folder'
   }, 60_000)
@@ -93,12 +97,14 @@ export async function uploadBrowserProject(
   invalidateRuntimeWorktreeCaches()
   try {
     check()
+    controls.onStage?.('Resolving new project workspace…')
     const detected = await call<{ worktrees: Worktree[] }>('worktree.detectedList', {
       repo: repo.id, acceptRepoCatalogKind: true
     }, 30_000)
     const workspace = detected.worktrees.find((worktree) => worktree.path === repo.path)
     if (!workspace) throw new Error('The new folder has no runtime workspace.')
     const owner = { worktree: toRuntimeWorktreeSelector(workspace.id), expectedExecutionHostId: 'local' }
+    controls.onStage?.('Transferring project files…')
     const directories = new Set<string>()
     let done = 0
     let sentBytes = 0

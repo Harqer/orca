@@ -3,6 +3,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { preventOutsideDismissWhenDirty } from '@/lib/overlay-interaction/outside-dismiss-guard'
 import type { AddRepoDialogStep } from './add-repo-dialog-types'
 import { AddRepoStepIndicator } from './AddRepoStepIndicator'
+import { isBrowserProjectUploadClient } from './browser-project-upload'
 
 export function AddRepoDialogChrome({
   children,
@@ -43,7 +44,9 @@ export function AddRepoDialogChrome({
         }}
         onCloseAutoFocus={onCloseAutoFocus}
         // Closing the dialog aborts the clone; require an explicit close while it runs.
-        onInteractOutside={preventOutsideDismissWhenDirty(() => isCloning)}
+        onInteractOutside={preventOutsideDismissWhenDirty(
+          () => isCloning || (step === 'server-path' && isBrowserProjectUploadClient())
+        )}
         className={`min-w-0 overflow-hidden sm:max-w-lg [&>*]:min-w-0 ${
           step === 'nested' ? 'max-h-[calc(100vh-2rem)] grid-rows-[auto_auto_minmax(0,1fr)]' : ''
         }`}
