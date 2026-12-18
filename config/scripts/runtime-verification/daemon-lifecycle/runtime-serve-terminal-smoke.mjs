@@ -1,5 +1,5 @@
-// Drive built Electron/orcad server through public pairing/RPC, create terminal and require real command output, then shutdown; --browser also checks provider actions.
-// Boot/port/host.platform can pass with dead PTYs when renderer fallback times out; both targets must satisfy the same end-to-end contract.
+// Drive built Electron/Node or standalone orcad through public pairing/RPC and require real terminal output; --browser also checks provider actions.
+// Boot/port/host.platform can pass with dead PTYs when renderer fallback times out; all targets must satisfy the same end-to-end contract.
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -11,6 +11,8 @@ import {
   ORCAD_CLI_ENTRY_FILENAME,
   ORCAD_SERVER_ENTRY_FILENAME
 } from '../../../../src/shared/remote-runtime/orcad-distribution/orcad-artifacts.ts'
+import { orcadStandaloneExecutable } from '../../../../src/shared/remote-runtime/orcad-distribution/orcad-standalone-executable.ts'
+import { buildOrcaInternalChildArgs } from '../../../../src/shared/runtime/orcad-internal-child.ts'
 import { packagedNodeRuntimePath } from '../../orcad-distribution/prebuilds/build-orcad-node.mjs'
 import { currentTarget } from '../../orcad-distribution/prebuilds/server-build-target.mjs'
 
@@ -33,8 +35,22 @@ function fail(message) {
   process.exitCode = 1
 }
 
-// Use packaged Node/CLI for orcad and checkout desktop CLI for Electron.
+function standaloneOrcadBinary(root) {
+  const binary = join(root, 'out', 'orcad-bun', orcadStandaloneExecutable(process.platform))
+  if (!existsSync(binary)) {
+    throw new Error(`Missing standalone Orcad at ${binary}; run pnpm build:orcad:bun`)
+  }
+  return binary
+}
+
+// Use the standalone binary's own CLI, packaged Node/CLI, or checkout desktop CLI.
 export function resolveCli(target, root = projectDir) {
+  if (target === 'orcad-bun') {
+    return {
+      command: standaloneOrcadBinary(root),
+      prefix: buildOrcaInternalChildArgs('cli')
+    }
+  }
   if (target === 'orcad') {
     const directory = join(root, 'out', 'orcad')
     const built = join(directory, ORCAD_CLI_ENTRY_FILENAME)
@@ -173,9 +189,18 @@ function resolveLaunch(userDataDir) {
       env: { ORCA_USER_DATA: userDataDir }
     }
   }
+  if (target === 'orcad-bun') {
+    const binary = standaloneOrcadBinary(projectDir)
+    return {
+      label: `standalone orcad (${binary})`,
+      command: binary,
+      args: ['--port', String(PORT), '--json'],
+      env: { ORCA_USER_DATA: userDataDir }
+    }
+  }
   if (target !== 'electron') {
     throw new Error(
-      `--target (or ORCA_SMOKE_TARGET) must be 'electron' or 'orcad', got '${target}'`
+      `--target (or ORCA_SMOKE_TARGET) must be 'electron', 'orcad', or 'orcad-bun', got '${target}'`
     )
   }
   const serveArgs = [

@@ -21,3 +21,34 @@ See [Daytona lifecycle](https://github.com/daytona/skills/blob/main/skills/dayto
 - With explicit owner approval and available provider credits, verify a single short agent prompt, streamed output, and multiple independent worktrees. Do not automatically run model calls or increase the sandbox's budget or timeout.
 
 A successful Vercel build or mocked provider test is not proof of authenticated native RPC, physical cloud execution, credential persistence or live agent execution.
+
+## Rust-backed runtime qualification
+
+The existing Daytona provisioning path builds the Node-compatible server using
+`pnpm build:orcad`. Its successful terminal smoke test does not distinguish a
+Rust PTY host from the Node compatibility fallback. The upstream standalone Bun
+distribution instead requires the Rust terminal host and filesystem sidecar.
+Qualify it separately before migrating the existing persistent profile.
+
+On the Linux build host with the pinned Bun version, Rust toolchain, installed
+workspace dependencies, Node-server prebuild slot and required mobile-web bundle
+(use the existing
+`node-server-tests.yml` standalone qualification lane):
+
+```bash
+node config/scripts/native-build/build-orca-terminal-host.mjs --glibc-floor=server
+node config/scripts/native-build/build-orca-sidecar.mjs --glibc-floor=server
+pnpm build:orcad:bun --smoke
+ORCA_BACKGROUND_LAUNCH=1 node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+  config/scripts/runtime-verification/daemon-lifecycle/runtime-serve-terminal-smoke.mjs \
+  --target orcad-bun
+```
+
+The standalone target uses the same native CLI and pairing/RPC terminal
+round trip with an isolated temporary profile and Git workspace. Require both
+the standalone build smoke and the terminal round trip; boot readiness alone
+does not demonstrate terminal execution. Neither step invokes a model or
+changes the active Daytona runtime. Browser, file-watch, provider
+authentication, reconnect/persistence and concurrent-session qualification
+remain separate gates before cutover. Keep the current Node deployment and
+profile intact until these gates pass.
